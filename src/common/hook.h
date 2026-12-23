@@ -24,4 +24,16 @@ bool install_inline_or_chain(InlineHook& h, void* target, void* detour, size_t s
 
 void remove_inline(InlineHook& h);
 
+struct IatHook {
+    void*  mod = nullptr;
+    void** slot = nullptr;
+    void*  orig = nullptr;
+    void*  detour = nullptr;
+    bool   installed = false;
+};
+
+// Patches a PE64 IAT entry in `mod` for `target_dll!target_fn` (idempotent, chains cleanly).
+bool install_iat_hook(IatHook& h, void* mod, const char* target_dll, const char* target_fn, void* detour);
+void remove_iat_hook(IatHook& h);
+
 } // namespace gtmf::hook

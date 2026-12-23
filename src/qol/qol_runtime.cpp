@@ -8,6 +8,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -61,6 +62,132 @@ void update_cached_hwnd(HWND fg) {
 }
 
 // =========================================================================
+// Steam-Safe Input IAT Hooks (zero GWLP_WNDPROC mutation, zero click-through)
+// =========================================================================
+using DispatchMessageA_t = LRESULT(WINAPI*)(const MSG*);
+using GetAsyncKeyState_t = SHORT(WINAPI*)(int);
+using GetRawInputData_t  = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+
+hook::IatHook g_iat_main_dispatch;
+hook::IatHook g_iat_main_gaks;
+hook::IatHook g_iat_bgame_gaks;
+hook::IatHook g_iat_input_raw;
+hook::IatHook g_iat_input_gaks;
+std::atomic<bool> g_input_hooks_installed{false};
+std::atomic<bool> g_basic_input_hooked{false};
+
+LRESULT WINAPI Detour_MainDispatchMessageA(const MSG* lpMsg) {
+    if (lpMsg && lpMsg->hwnd) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(lpMsg->hwnd, &pid);
+        if (pid == GetCurrentProcessId()) {
+            switch (lpMsg->message) {
+                case WM_LBUTTONDOWN:
+                case WM_LBUTTONDBLCLK:
+                    if (qol::is_pointer_over_ui()) {
+                        qol::set_ui_mouse_held(true);
+                        qol::on_ui_mouse_click(static_cast<float>(GET_X_LPARAM(lpMsg->lParam)),
+                                               static_cast<float>(GET_Y_LPARAM(lpMsg->lParam)), false);
+                        return 0;
+                    }
+                    break;
+                case WM_RBUTTONDOWN:
+                case WM_RBUTTONDBLCLK:
+                    if (qol::is_pointer_over_ui()) {
+                        qol::set_ui_mouse_held(true);
+                        qol::on_ui_mouse_click(static_cast<float>(GET_X_LPARAM(lpMsg->lParam)),
+                                               static_cast<float>(GET_Y_LPARAM(lpMsg->lParam)), true);
+                        return 0;
+                    }
+                    break;
+                case WM_LBUTTONUP:
+                case WM_RBUTTONUP:
+                    if (qol::is_ui_mouse_held() || qol::is_pointer_over_ui()) {
+                        qol::set_ui_mouse_held(false);
+                        return 0;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    auto orig = reinterpret_cast<DispatchMessageA_t>(g_iat_main_dispatch.orig);
+    return orig ? orig(lpMsg) : ::DispatchMessageA(lpMsg);
+}
+
+SHORT WINAPI Detour_Gaks_Impl(int vKey, void* orig_ptr) {
+    if ((vKey == VK_LBUTTON || vKey == VK_RBUTTON) &&
+        (qol::is_pointer_over_ui() || qol::is_ui_mouse_held())) {
+        return 0;
+    }
+    auto orig = reinterpret_cast<GetAsyncKeyState_t>(orig_ptr);
+    return orig ? orig(vKey) : ::GetAsyncKeyState(vKey);
+}
+
+SHORT WINAPI Detour_MainGaks(int vKey)  { return Detour_Gaks_Impl(vKey, g_iat_main_gaks.orig); }
+SHORT WINAPI Detour_BGameGaks(int vKey) { return Detour_Gaks_Impl(vKey, g_iat_bgame_gaks.orig); }
+SHORT WINAPI Detour_InputGaks(int vKey) { return Detour_Gaks_Impl(vKey, g_iat_input_gaks.orig); }
+
+UINT WINAPI Detour_InputGetRawInputData(HRAWINPUT hRaw, UINT uiCmd, LPVOID pData, PUINT pcbSize, UINT cbHdr) {
+    auto orig = reinterpret_cast<GetRawInputData_t>(g_iat_input_raw.orig);
+    UINT ret = orig ? orig(hRaw, uiCmd, pData, pcbSize, cbHdr)
+                    : ::GetRawInputData(hRaw, uiCmd, pData, pcbSize, cbHdr);
+    if (ret != static_cast<UINT>(-1) && pData != nullptr && uiCmd == RID_INPUT &&
+        (qol::is_pointer_over_ui() || qol::is_ui_mouse_held())) {
+        auto* raw = reinterpret_cast<RAWINPUT*>(pData);
+        if (raw->header.dwType == RIM_TYPEMOUSE) {
+            raw->data.mouse.usButtonFlags &= ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP |
+                                               RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP);
+        }
+    }
+    return ret;
+}
+
+void ensure_late_input_iat_hooks() {
+    if (g_basic_input_hooked.load()) return;
+    HMODULE h_inp = GetModuleHandleA("basic_input.codelib");
+    if (!h_inp) return;
+    if (g_basic_input_hooked.exchange(true)) return;
+    hook::install_iat_hook(g_iat_input_raw,  h_inp, "USER32.dll", "GetRawInputData",
+                           reinterpret_cast<void*>(&Detour_InputGetRawInputData));
+    hook::install_iat_hook(g_iat_input_gaks, h_inp, "USER32.dll", "GetAsyncKeyState",
+                           reinterpret_cast<void*>(&Detour_InputGaks));
+}
+
+void install_input_iat_hooks() {
+    if (g_input_hooks_installed.exchange(true)) return;
+    HMODULE h_main  = GetModuleHandleA("base_main.codelib");
+    HMODULE h_bgame = GetModuleHandleA("basic_game.codelib");
+    if (h_main) {
+        hook::install_iat_hook(g_iat_main_dispatch, h_main, "USER32.dll", "DispatchMessageA",
+                               reinterpret_cast<void*>(&Detour_MainDispatchMessageA));
+        hook::install_iat_hook(g_iat_main_gaks,     h_main, "USER32.dll", "GetAsyncKeyState",
+                               reinterpret_cast<void*>(&Detour_MainGaks));
+    }
+    if (h_bgame) {
+        hook::install_iat_hook(g_iat_bgame_gaks, h_bgame, "USER32.dll", "GetAsyncKeyState",
+                               reinterpret_cast<void*>(&Detour_BGameGaks));
+    }
+    ensure_late_input_iat_hooks();
+    LOG_INFO("Input IAT hooks installed (disp=%d, gaks=%d/%d, raw=%d)",
+             g_iat_main_dispatch.installed ? 1 : 0,
+             g_iat_main_gaks.installed ? 1 : 0,
+             g_iat_bgame_gaks.installed ? 1 : 0,
+             g_iat_input_raw.installed ? 1 : 0);
+}
+
+void remove_input_iat_hooks() {
+    if (!g_input_hooks_installed.exchange(false)) return;
+    hook::remove_iat_hook(g_iat_input_raw);
+    hook::remove_iat_hook(g_iat_input_gaks);
+    hook::remove_iat_hook(g_iat_bgame_gaks);
+    hook::remove_iat_hook(g_iat_main_gaks);
+    hook::remove_iat_hook(g_iat_main_dispatch);
+    g_basic_input_hooked.store(false);
+}
+
+// =========================================================================
 // Co-op Plugin Callbacks (attached to gtmf-coop Host ABI v1)
 // =========================================================================
 void cb_battle_init(uintptr_t /*adv_game_base*/) {
@@ -73,6 +200,7 @@ void cb_battle_init(uintptr_t /*adv_game_base*/) {
 
 void cb_frame_update(void* intereff, bool /*battle_started*/, bool /*coop_active*/,
                      bool menu_open, bool win_focused) {
+    ensure_late_input_iat_hooks();
     if (win_focused && g_coop_api && g_coop_api->get_real_foreground_window) {
         update_cached_hwnd(reinterpret_cast<HWND>(g_coop_api->get_real_foreground_window()));
     } else if (win_focused) {
@@ -422,6 +550,7 @@ void __fastcall Detour_PrePresent(void* rend) {
 }
 
 void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
+    ensure_late_input_iat_hooks();
     float vp[16] = {};
     if (seh_read_vp(intereff, vp)) {
         std::lock_guard<std::mutex> lk(g_cam_mtx);
@@ -492,6 +621,7 @@ bool try_attach_coop() {
     if (api->register_plugin(&cb)) {
         g_attached_coop.store(true);
         cb_battle_init(0);
+        install_input_iat_hooks();
         LOG_INFO("gtmf_tactical_qol attached to gtmf-coop Host ABI v1");
         return true;
     }
@@ -519,6 +649,7 @@ DWORD WINAPI init_thread(LPVOID) {
                 Sleep(30);
             }
             sp::install_standalone(h_interf, h_rend);
+            install_input_iat_hooks();
             return 0;
         }
         Sleep(50);
@@ -541,6 +672,7 @@ void start(const GtmfPluginLoaderInfoV1* info) {
 }
 
 void stop() {
+    remove_input_iat_hooks();
     sp::remove_standalone();
     log::shutdown();
 }

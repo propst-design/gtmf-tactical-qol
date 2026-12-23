@@ -8,6 +8,8 @@ namespace gtmf::qol {
 
 struct QolConfig {
     bool     master_enabled      = true;
+    bool     show_toolbar        = true;
+    bool     toolbar_collapsed   = false;
     bool     show_legend         = true;
     bool     cover_on_start      = false;
     bool     show_natural_cover  = true;
@@ -79,12 +81,18 @@ struct QolRenderSnapshot {
     bool           show_world_markers  = true;
     CameraBookmark bookmarks[4];
 
-    // UI / Legend / Toast
-    bool        show_legend   = true;
-    bool        panel_open    = false;
-    bool        has_toast     = false;
-    bool        toast_is_warn = false;
-    float       toast_age_sec = 0.0f;
+    // UI / Toolbar / Legend / Toast
+    bool        show_toolbar      = true;
+    bool        toolbar_collapsed = false;
+    bool        show_legend       = true;
+    bool        panel_open        = false;
+    bool        menu_open         = false;
+    float       mouse_x           = -1.0f;
+    float       mouse_y           = -1.0f;
+    bool        mouse_down        = false;
+    bool        has_toast         = false;
+    bool        toast_is_warn     = false;
+    float       toast_age_sec     = 0.0f;
     std::string toast_text;
 };
 
@@ -94,17 +102,28 @@ void reset_battle_state();
 void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool window_focused);
 QolRenderSnapshot get_render_snapshot();
 
-// Thread-safe runtime toggles (used by hotkeys and F6 -> BATTLE tab UI)
+// UI mouse & screen dimension bridge (used by IAT input hooks & D3D11 overlay)
+void set_screen_dims(float sw, float sh);
+bool is_pointer_over_ui();
+void on_ui_mouse_click(float client_x, float client_y, bool is_right_click);
+void set_ui_mouse_held(bool held);
+bool is_ui_mouse_held();
+
+// Thread-safe runtime toggles (used by hotkeys, toolbar buttons, and F6 -> BATTLE tab UI)
 bool is_cover_on();
 bool is_natural_cover_on();
 bool is_rangefinder_on();
 bool is_rings_on();
 bool is_panel_open();
+bool is_cam_pins_on();
+bool is_toolbar_collapsed();
 
 void toggle_cover();
 void toggle_natural_cover();
 void toggle_rangefinder();
 void toggle_rings();
 void toggle_panel();
+void toggle_cam_pins();
+void toggle_toolbar_collapsed();
 
 } // namespace gtmf::qol

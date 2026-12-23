@@ -154,4 +154,76 @@ void remove_inline(InlineHook& h) {
     h.installed = false;
 }
 
+bool install_iat_hook(IatHook& h, void* mod_ptr, const char* target_dll, const char* target_fn, void* detour) {
+    if (h.installed) return true;
+    if (!mod_ptr || !target_dll || !target_fn || !detour) return false;
+
+    auto base = reinterpret_cast<uintptr_t>(mod_ptr);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return false;
+
+    auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name != 0; ++imp) {
+        const char* dll_name = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll_name, target_dll) != 0) continue;
+
+        auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(
+            base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+
+        for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+            if (IMAGE_SNAP_BY_ORDINAL64(orig_thunk->u1.Ordinal)) continue;
+            auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + orig_thunk->u1.AddressOfData);
+            if (strcmp(ibn->Name, target_fn) != 0) continue;
+
+            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            if (*slot == detour) {
+                h.mod = mod_ptr;
+                h.slot = slot;
+                h.detour = detour;
+                h.installed = true;
+                return true;
+            }
+            DWORD old_prot = 0;
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                LOG_ERROR("install_iat_hook: VirtualProtect failed for %s!%s (%lu)", target_dll, target_fn, GetLastError());
+                return false;
+            }
+            h.orig = *slot;
+            *slot = detour;
+            DWORD dummy = 0;
+            VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+
+            h.mod = mod_ptr;
+            h.slot = slot;
+            h.detour = detour;
+            h.installed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void remove_iat_hook(IatHook& h) {
+    if (!h.installed || !h.slot) return;
+    if (*h.slot == h.detour) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(h.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            *h.slot = h.orig;
+            DWORD dummy = 0;
+            VirtualProtect(h.slot, sizeof(void*), old_prot, &dummy);
+        }
+    }
+    h.installed = false;
+    h.slot = nullptr;
+    h.orig = nullptr;
+    h.detour = nullptr;
+    h.mod = nullptr;
+}
+
 } // namespace gtmf::hook

@@ -1,5 +1,6 @@
 #include "qol_overlay.h"
 #include "qol_engine.h"
+#include "qol_ui_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,21 +34,41 @@ void draw_cross_x(const GtmfOverlayDrawV1* d, float cx, float cy, float r, float
     d->push_line(cx - r, cy + r, cx + r, cy - r, thick, cr, cg, cb, ca);
 }
 
-void draw_badge(const GtmfOverlayDrawV1* d, float x, float y, float w, float h,
-                const char* label, bool on, float ar, float ag, float ab) {
-    d->push_rect(x, y, w, h, 0.05f, 0.07f, 0.06f, 0.90f);
-    d->push_border(x, y, w, h, 1.0f, on ? ar : 0.30f, on ? ag : 0.35f, on ? ab : 0.32f, on ? 0.85f : 0.55f);
-    if (on) {
-        d->push_rect(x, y, w, 2.0f, ar, ag, ab, 0.95f);
+void draw_ui_btn(const GtmfOverlayDrawV1* d, const qol::UiRect& r, const char* label,
+                 bool active, bool hovered, bool pressed, bool disabled,
+                 float ar, float ag, float ab) {
+    // Drop shadow
+    d->push_rect(r.x + 1.5f, r.y + 1.5f, r.w, r.h, 0.0f, 0.0f, 0.0f, 0.48f);
+
+    float bg_r = active ? ar * 0.28f : (hovered ? 0.14f : 0.06f);
+    float bg_g = active ? ag * 0.28f : (hovered ? 0.17f : 0.08f);
+    float bg_b = active ? ab * 0.28f : (hovered ? 0.15f : 0.07f);
+    if (pressed && !disabled) {
+        bg_r += 0.08f; bg_g += 0.09f; bg_b += 0.07f;
     }
-    d->push_text_centered(x, y, w, h, 1.05f, label,
-                          on ? 0.96f : 0.62f, on ? 0.97f : 0.65f, on ? 0.92f : 0.60f, 0.96f);
+    d->push_rect(r.x, r.y, r.w, r.h, bg_r, bg_g, bg_b, disabled ? 0.65f : 0.92f);
+
+    float br = (active || hovered) ? ar : 0.34f;
+    float bg = (active || hovered) ? ag : 0.40f;
+    float bb = (active || hovered) ? ab : 0.32f;
+    float ba = disabled ? 0.28f : (active ? 0.96f : (hovered ? 0.88f : 0.60f));
+    d->push_border(r.x, r.y, r.w, r.h, (active || hovered) ? 1.4f : 1.0f, br, bg, bb, ba);
+
+    if (active && !disabled) {
+        d->push_rect(r.x, r.y, r.w, 2.0f, ar, ag, ab, 0.98f);
+    }
+
+    float tr = disabled ? 0.46f : ((active || hovered) ? 0.98f : 0.86f);
+    float tg = disabled ? 0.48f : ((active || hovered) ? 0.98f : 0.89f);
+    float tb = disabled ? 0.44f : ((active || hovered) ? 0.92f : 0.82f);
+    d->push_text_centered(r.x, r.y, r.w, r.h, 1.02f, label, tr, tg, tb, disabled ? 0.60f : 0.96f);
 }
 
 } // namespace
 
 void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
     if (!d || !is_tacgame) return;
+    qol::set_screen_dims(d->screen_w, d->screen_h);
     auto snap = qol::get_render_snapshot();
     if (!snap.master_enabled || !snap.has_cam) return;
 
@@ -206,38 +227,134 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
         }
     }
 
-    // 4. Quick Settings & Hotkey Legend Panel (Alt+Q)
-    if (snap.panel_open) {
-        const float pw = 290.0f;
-        const float ph = 186.0f;
-        const float px = sw - pw - 66.0f;
-        const float py = 64.0f;
+    // 4. Clickable Tactical QoL Toolbar & Bookmark Drawer (hidden when F6 Co-op menu is open)
+    if (snap.show_toolbar && !snap.menu_open) {
+        auto lay = qol::compute_toolbar_layout(sw, sh, snap.toolbar_collapsed, snap.panel_open);
+        qol::UiButtonId hov = qol::hit_test_button(lay, snap.mouse_x, snap.mouse_y);
 
-        d->push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f);
-        d->push_rect(px, py, pw, ph, 0.05f, 0.07f, 0.06f, 0.92f);
-        d->push_rect(px, py, pw, 2.0f, 0.94f, 0.76f, 0.28f, 0.95f);
-        d->push_border(px, py, pw, ph, 1.0f, 0.36f, 0.44f, 0.36f, 0.75f);
+        if (lay.collapsed) {
+            bool any_on = snap.cover_on || snap.range_on;
+            draw_ui_btn(d, lay.btn_collapse, "QOL",
+                        any_on, hov == qol::UiButtonId::Collapse,
+                        snap.mouse_down && hov == qol::UiButtonId::Collapse, false,
+                        0.94f, 0.76f, 0.28f);
+            if (hov == qol::UiButtonId::Collapse) {
+                d->push_pill_tag(lay.btn_collapse.x + lay.btn_collapse.w * 0.5f - 28.0f,
+                                 lay.btn_collapse.y + lay.btn_collapse.h + 14.0f,
+                                 0.92f, "EXPAND QOL BAR", 0.94f, 0.76f, 0.28f, 0.92f);
+            }
+        } else {
+            int saved_count = 0;
+            for (const auto& bm : snap.bookmarks) {
+                if (bm.saved) ++saved_count;
+            }
+            char cams_lbl[24];
+            if (saved_count > 0) snprintf(cams_lbl, sizeof(cams_lbl), "CAMS(%d)", saved_count);
+            else                 snprintf(cams_lbl, sizeof(cams_lbl), "CAMS");
 
-        d->push_text(px + 10.0f, py + 9.0f, 1.15f, "TACTICAL QOL OVERLAY", 0.94f, 0.78f, 0.30f, 0.98f);
-        d->push_text(px + pw - 52.0f, py + 10.0f, 0.95f, "[ALT+Q]", 0.65f, 0.70f, 0.65f, 0.85f);
+            draw_ui_btn(d, lay.btn_cover, "COVER",
+                        snap.cover_on, hov == qol::UiButtonId::Cover,
+                        snap.mouse_down && hov == qol::UiButtonId::Cover, false,
+                        0.28f, 0.84f, 0.78f);
+            draw_ui_btn(d, lay.btn_los, "LOS",
+                        snap.range_on, hov == qol::UiButtonId::Los,
+                        snap.mouse_down && hov == qol::UiButtonId::Los, false,
+                        0.30f, 0.92f, 0.50f);
+            draw_ui_btn(d, lay.btn_rings, "RINGS",
+                        snap.rings_on && snap.range_on, hov == qol::UiButtonId::Rings,
+                        snap.mouse_down && hov == qol::UiButtonId::Rings, false,
+                        0.94f, 0.76f, 0.28f);
+            draw_ui_btn(d, lay.btn_drawer, cams_lbl,
+                        snap.panel_open, hov == qol::UiButtonId::Drawer,
+                        snap.mouse_down && hov == qol::UiButtonId::Drawer, false,
+                        0.42f, 0.78f, 0.96f);
+            draw_ui_btn(d, lay.btn_collapse, "-",
+                        false, hov == qol::UiButtonId::Collapse,
+                        snap.mouse_down && hov == qol::UiButtonId::Collapse, false,
+                        0.82f, 0.84f, 0.76f);
 
-        float bw = (pw - 26.0f) * 0.5f;
-        draw_badge(d, px + 10.0f, py + 32.0f, bw, 22.0f, "COVER [ALT+C]", snap.cover_on, 0.28f, 0.84f, 0.78f);
-        draw_badge(d, px + 16.0f + bw, py + 32.0f, bw, 22.0f, "LOS/RNG [ALT+R]", snap.range_on, 0.30f, 0.92f, 0.50f);
-        draw_badge(d, px + 10.0f, py + 58.0f, bw, 22.0f, "RINGS [ALT+G]", snap.rings_on, 0.94f, 0.76f, 0.28f);
-        draw_badge(d, px + 16.0f + bw, py + 58.0f, bw, 22.0f, "NAT COVER", snap.show_natural_cover, 0.72f, 0.76f, 0.52f);
+            // Hover tooltip when drawer is closed
+            if (!lay.drawer_open && hov != qol::UiButtonId::None) {
+                const char* tip = nullptr;
+                float tip_cx = lay.toolbar_bounds.x + lay.toolbar_bounds.w * 0.5f;
+                float tr = 0.94f, tg = 0.76f, tb = 0.28f;
+                switch (hov) {
+                    case qol::UiButtonId::Cover:
+                        tip = "COVER INSPECTOR [ALT+C] | R-CLICK: NAT COVER";
+                        tip_cx = lay.btn_cover.x + lay.btn_cover.w * 0.5f;
+                        tr = 0.28f; tg = 0.84f; tb = 0.78f;
+                        break;
+                    case qol::UiButtonId::Los:
+                        tip = "RANGEFINDER & HULL-DOWN LOS [ALT+R]";
+                        tip_cx = lay.btn_los.x + lay.btn_los.w * 0.5f;
+                        tr = 0.30f; tg = 0.92f; tb = 0.50f;
+                        break;
+                    case qol::UiButtonId::Rings:
+                        tip = "TERRAIN RANGE RINGS [ALT+G]";
+                        tip_cx = lay.btn_rings.x + lay.btn_rings.w * 0.5f;
+                        break;
+                    case qol::UiButtonId::Drawer:
+                        tip = "CAMERA BOOKMARKS & OPTIONS [ALT+Q]";
+                        tip_cx = lay.btn_drawer.x + lay.btn_drawer.w * 0.5f;
+                        tr = 0.42f; tg = 0.78f; tb = 0.96f;
+                        break;
+                    case qol::UiButtonId::Collapse:
+                        tip = "COLLAPSE TOOLBAR";
+                        tip_cx = lay.btn_collapse.x - 24.0f;
+                        break;
+                    default: break;
+                }
+                if (tip) {
+                    float clamped_x = (std::min)(sw - 180.0f, tip_cx);
+                    d->push_pill_tag(clamped_x, lay.toolbar_bounds.y + lay.toolbar_bounds.h + 14.0f,
+                                     0.92f, tip, tr, tg, tb, 0.95f);
+                }
+            }
 
-        d->push_text(px + 10.0f, py + 90.0f, 1.00f, "CAMERA BOOKMARKS:", 0.86f, 0.88f, 0.82f, 0.92f);
-        float slot_w = (pw - 32.0f) / 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            char sl[16];
-            snprintf(sl, sizeof(sl), "CAM %d", i + 1);
-            draw_badge(d, px + 10.0f + i * (slot_w + 4.0f), py + 106.0f, slot_w, 20.0f,
-                       sl, snap.bookmarks[i].saved, 0.42f, 0.78f, 0.96f);
+            // Dropdown Drawer: Options + Clickable Camera Bookmarks
+            if (lay.drawer_open) {
+                const auto& db = lay.drawer_bounds;
+                d->push_rect(db.x + 2.0f, db.y + 2.0f, db.w, db.h, 0.0f, 0.0f, 0.0f, 0.48f);
+                d->push_rect(db.x, db.y, db.w, db.h, 0.05f, 0.07f, 0.06f, 0.93f);
+                d->push_rect(db.x, db.y, db.w, 2.0f, 0.94f, 0.76f, 0.28f, 0.96f);
+                d->push_border(db.x, db.y, db.w, db.h, 1.0f, 0.36f, 0.44f, 0.36f, 0.78f);
+
+                draw_ui_btn(d, lay.btn_nat_cover, "NAT COVER",
+                            snap.show_natural_cover, hov == qol::UiButtonId::NatCover,
+                            snap.mouse_down && hov == qol::UiButtonId::NatCover, false,
+                            0.72f, 0.76f, 0.52f);
+                draw_ui_btn(d, lay.btn_cam_pins, "CAM PINS",
+                            snap.show_world_markers, hov == qol::UiButtonId::CamPins,
+                            snap.mouse_down && hov == qol::UiButtonId::CamPins, false,
+                            0.42f, 0.78f, 0.96f);
+
+                d->push_text(db.x + 10.0f, lay.btn_nat_cover.y + 30.0f, 0.95f,
+                             snap.map_open ? "CAMERA BOOKMARKS (CLOSE 2D MAP)" : "CAMERA BOOKMARKS:",
+                             0.90f, 0.90f, 0.84f, 0.92f);
+
+                for (int i = 0; i < 4; ++i) {
+                    bool is_saved = snap.bookmarks[i].saved;
+                    char j_lbl[32];
+                    if (is_saved) snprintf(j_lbl, sizeof(j_lbl), "CAM %d  [ALT+%d]", i + 1, i + 1);
+                    else          snprintf(j_lbl, sizeof(j_lbl), "CAM %d  (EMPTY)", i + 1);
+
+                    auto j_id = static_cast<qol::UiButtonId>(static_cast<uint8_t>(qol::UiButtonId::CamJump1) + i);
+                    auto s_id = static_cast<qol::UiButtonId>(static_cast<uint8_t>(qol::UiButtonId::CamSet1) + i);
+
+                    draw_ui_btn(d, lay.btn_cam_jump[i], j_lbl,
+                                is_saved, hov == j_id, snap.mouse_down && hov == j_id, snap.map_open,
+                                0.42f, 0.78f, 0.96f);
+                    draw_ui_btn(d, lay.btn_cam_set[i], "SET",
+                                false, hov == s_id, snap.mouse_down && hov == s_id, snap.map_open,
+                                0.94f, 0.76f, 0.28f);
+                }
+
+                d->push_text(db.x + 10.0f, db.y + db.h - 32.0f, 0.88f,
+                             "HOTKEYS: ALT+C/R/G | ALT+Q DRAWER", 0.68f, 0.74f, 0.68f, 0.86f);
+                d->push_text(db.x + 10.0f, db.y + db.h - 18.0f, 0.88f,
+                             "CAMS: CTRL+ALT+1..4 SAVE | ALT+1..4 JUMP", 0.68f, 0.74f, 0.68f, 0.86f);
+            }
         }
-        d->push_text(px + 10.0f, py + 136.0f, 0.95f, "SAVE: CTRL+ALT+1..4", 0.74f, 0.78f, 0.72f, 0.88f);
-        d->push_text(px + 10.0f, py + 150.0f, 0.95f, "JUMP: ALT+1..4", 0.74f, 0.78f, 0.72f, 0.88f);
-        d->push_text(px + 10.0f, py + 164.0f, 0.95f, "TRENCHES: ALT+D (IF INSTALLED)", 0.62f, 0.68f, 0.62f, 0.80f);
     }
 
     // 5. Crisp Toast Banner (offset from Trench Digging's sh-196 to avoid overlap)

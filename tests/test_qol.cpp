@@ -1,4 +1,5 @@
 #include "../src/qol/qol_math.h"
+#include "../src/qol/qol_ui_layout.h"
 #include "../src/common/hook.h"
 #include "../src/common/log.h"
 #include "../../gtmf_mod_manager/sdk/gtmf_plugin_api.h"
@@ -210,6 +211,65 @@ int test_hook_chaining() {
     return 0;
 }
 
+int test_ui_layout_and_hit_testing() {
+    ++g_tests_run;
+    const float resolutions[3][2] = {{1280.0f, 720.0f}, {1920.0f, 1080.0f}, {2560.0f, 1440.0f}};
+    for (const auto& res : resolutions) {
+        float sw = res[0], sh = res[1];
+
+        // Collapsed state: inside GTMF safe margins (x >= 184, x+w <= sw-60, y >= 54, y+h <= sh-130)
+        auto col = compute_toolbar_layout(sw, sh, true, true);
+        CHECK(col.collapsed);
+        CHECK(!col.drawer_open);
+        CHECK(col.toolbar_bounds.x >= 184.0f);
+        CHECK(col.toolbar_bounds.x + col.toolbar_bounds.w <= sw - 60.0f);
+        CHECK(col.toolbar_bounds.y >= 54.0f);
+        CHECK(col.toolbar_bounds.y + col.toolbar_bounds.h <= sh - 130.0f);
+        CHECK(hit_test_button(col, col.btn_collapse.x + 5.0f, col.btn_collapse.y + 5.0f) == UiButtonId::Collapse);
+        CHECK(hit_test_button(col, 10.0f, 10.0f) == UiButtonId::None);
+
+        // Expanded + Drawer open: inside GTMF safe margins
+        auto exp = compute_toolbar_layout(sw, sh, false, true);
+        CHECK(!exp.collapsed);
+        CHECK(exp.drawer_open);
+        CHECK(exp.toolbar_bounds.x >= 184.0f);
+        CHECK(exp.toolbar_bounds.x + exp.toolbar_bounds.w <= sw - 60.0f);
+        CHECK(exp.drawer_bounds.y + exp.drawer_bounds.h <= sh - 130.0f);
+        CHECK(point_in_ui(exp, exp.btn_cover.x + 4.0f, exp.btn_cover.y + 4.0f));
+        CHECK(point_in_ui(exp, exp.btn_cam_set[3].x + 4.0f, exp.btn_cam_set[3].y + 4.0f));
+        CHECK(!point_in_ui(exp, 100.0f, 100.0f));
+
+        auto center_of = [](const UiRect& r, float* ox, float* oy) {
+            *ox = r.x + r.w * 0.5f;
+            *oy = r.y + r.h * 0.5f;
+        };
+        struct { UiRect r; UiButtonId id; } cases[] = {
+            {exp.btn_collapse, UiButtonId::Collapse},
+            {exp.btn_cover,    UiButtonId::Cover},
+            {exp.btn_los,      UiButtonId::Los},
+            {exp.btn_rings,    UiButtonId::Rings},
+            {exp.btn_drawer,   UiButtonId::Drawer},
+            {exp.btn_nat_cover,UiButtonId::NatCover},
+            {exp.btn_cam_pins, UiButtonId::CamPins},
+            {exp.btn_cam_jump[0], UiButtonId::CamJump1},
+            {exp.btn_cam_jump[1], UiButtonId::CamJump2},
+            {exp.btn_cam_jump[2], UiButtonId::CamJump3},
+            {exp.btn_cam_jump[3], UiButtonId::CamJump4},
+            {exp.btn_cam_set[0],  UiButtonId::CamSet1},
+            {exp.btn_cam_set[1],  UiButtonId::CamSet2},
+            {exp.btn_cam_set[2],  UiButtonId::CamSet3},
+            {exp.btn_cam_set[3],  UiButtonId::CamSet4},
+        };
+        for (const auto& c : cases) {
+            float cx = 0.0f, cy = 0.0f;
+            center_of(c.r, &cx, &cy);
+            CHECK(hit_test_button(exp, cx, cy) == c.id);
+        }
+    }
+    printf("  [PASS] test_ui_layout_and_hit_testing\n");
+    return 0;
+}
+
 int test_plugin_dll_load() {
     ++g_tests_run;
     HMODULE mod = LoadLibraryW(L"build\\gtmf_tactical_qol.dll");
@@ -229,6 +289,7 @@ int main() {
     if (test_terrain_los_and_hulldown() != 0) return 1;
     if (test_cover_classification_and_dedup() != 0) return 1;
     if (test_hook_chaining() != 0) return 1;
+    if (test_ui_layout_and_hit_testing() != 0) return 1;
     if (test_plugin_dll_load() != 0) return 1;
     printf("All %d test suites PASSED.\n", g_tests_run);
     return 0;

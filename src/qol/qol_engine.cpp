@@ -1,4 +1,5 @@
 #include "qol_engine.h"
+#include "qol_ui_layout.h"
 #include "../common/log.h"
 
 #ifndef NOMINMAX
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 
 namespace gtmf::qol {
@@ -53,6 +55,24 @@ std::atomic<bool> g_natural_on{true};
 std::atomic<bool> g_range_on{false};
 std::atomic<bool> g_rings_on{true};
 std::atomic<bool> g_panel_open{false};
+std::atomic<bool> g_cam_pins_on{true};
+std::atomic<bool> g_toolbar_collapsed{false};
+std::atomic<bool> g_show_toolbar{true};
+std::atomic<bool> g_master_enabled{true};
+
+std::atomic<float> g_screen_w{1280.0f};
+std::atomic<float> g_screen_h{720.0f};
+std::atomic<HWND>  g_last_hwnd{nullptr};
+std::atomic<bool>  g_last_menu_open{false};
+std::atomic<bool>  g_last_focused{false};
+std::atomic<bool>  g_ui_mouse_held{false};
+
+struct UiClickEvent {
+    float x = 0.0f;
+    float y = 0.0f;
+    bool  right_click = false;
+};
+std::deque<UiClickEvent> g_click_queue;
 
 CameraBookmark g_bookmarks[4];
 std::string    g_toast_text;
@@ -445,7 +465,8 @@ static bool seh_restore_gamecam_bookmark(void* intereff, const CameraBookmark* b
     }
 }
 
-bool read_cursor_ndc(void* game_hwnd, float* out_ndc_x, float* out_ndc_y) {
+bool read_cursor_scaled(void* game_hwnd, float sw, float sh, float* out_sx, float* out_sy,
+                        float* out_ndc_x, float* out_ndc_y) {
     HWND hwnd = reinterpret_cast<HWND>(game_hwnd);
     if (!hwnd || !IsWindow(hwnd)) return false;
     POINT pt{};
@@ -453,13 +474,61 @@ bool read_cursor_ndc(void* game_hwnd, float* out_ndc_x, float* out_ndc_y) {
     if (!ScreenToClient(hwnd, &pt)) return false;
     RECT rc{};
     if (!GetClientRect(hwnd, &rc)) return false;
-    float w = static_cast<float>(rc.right - rc.left);
-    float h = static_cast<float>(rc.bottom - rc.top);
-    if (w < 16.0f || h < 16.0f) return false;
+    float cw = static_cast<float>(rc.right - rc.left);
+    float ch = static_cast<float>(rc.bottom - rc.top);
+    if (cw < 16.0f || ch < 16.0f) return false;
     if (pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom) return false;
-    *out_ndc_x = (static_cast<float>(pt.x) / w) * 2.0f - 1.0f;
-    *out_ndc_y = 1.0f - (static_cast<float>(pt.y) / h) * 2.0f;
+    if (out_sx)    *out_sx    = static_cast<float>(pt.x) * (sw / cw);
+    if (out_sy)    *out_sy    = static_cast<float>(pt.y) * (sh / ch);
+    if (out_ndc_x) *out_ndc_x = (static_cast<float>(pt.x) / cw) * 2.0f - 1.0f;
+    if (out_ndc_y) *out_ndc_y = 1.0f - (static_cast<float>(pt.y) / ch) * 2.0f;
     return true;
+}
+
+void save_bookmark_slot(void* intereff, int slot_idx, bool map_open) {
+    if (slot_idx < 0 || slot_idx >= 4) return;
+    if (map_open) {
+        set_toast("CLOSE 2D MAP FOR CAMERA BOOKMARKS", true);
+        return;
+    }
+    CameraBookmark bm{};
+    if (seh_save_gamecam_bookmark(intereff, &bm)) {
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_bookmarks[slot_idx] = bm;
+        }
+        char msg[64];
+        snprintf(msg, sizeof(msg), "SAVED CAM BOOKMARK %d", slot_idx + 1);
+        set_toast(msg, false);
+        LOG_INFO("Saved camera bookmark %d at (%.1f, %.1f, %.1f) h=%.1f",
+                 slot_idx + 1, bm.x, bm.y, bm.z, bm.height);
+    }
+}
+
+void jump_bookmark_slot(void* intereff, int slot_idx, bool map_open) {
+    if (slot_idx < 0 || slot_idx >= 4) return;
+    if (map_open) {
+        set_toast("CLOSE 2D MAP FOR CAMERA BOOKMARKS", true);
+        return;
+    }
+    CameraBookmark bm{};
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        bm = g_bookmarks[slot_idx];
+    }
+    if (!bm.saved) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "BOOKMARK %d NOT SET (CLICK SET)", slot_idx + 1);
+        set_toast(msg, true);
+        return;
+    }
+    float gy = bm.y;
+    seh_get_ground_height(intereff, bm.x, bm.z, &gy);
+    if (seh_restore_gamecam_bookmark(intereff, &bm, gy)) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "CAMERA -> BOOKMARK %d", slot_idx + 1);
+        set_toast(msg, false);
+    }
 }
 
 } // namespace
@@ -468,6 +537,8 @@ void load_config(const char* ini_path_utf8) {
     QolConfig cfg;
     if (ini_path_utf8 && ini_path_utf8[0]) {
         cfg.master_enabled     = GetPrivateProfileIntA("general", "enabled", 1, ini_path_utf8) != 0;
+        cfg.show_toolbar       = GetPrivateProfileIntA("general", "show_toolbar", 1, ini_path_utf8) != 0;
+        cfg.toolbar_collapsed  = GetPrivateProfileIntA("general", "toolbar_collapsed", 0, ini_path_utf8) != 0;
         cfg.show_legend        = GetPrivateProfileIntA("general", "show_legend", 1, ini_path_utf8) != 0;
         cfg.cover_on_start     = GetPrivateProfileIntA("cover", "enabled_on_start", 0, ini_path_utf8) != 0;
         cfg.show_natural_cover = GetPrivateProfileIntA("cover", "show_natural_cover", 1, ini_path_utf8) != 0;
@@ -492,10 +563,14 @@ void load_config(const char* ini_path_utf8) {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_cfg = cfg;
     }
+    g_master_enabled.store(cfg.master_enabled);
+    g_show_toolbar.store(cfg.show_toolbar);
+    g_toolbar_collapsed.store(cfg.toolbar_collapsed);
     g_cover_on.store(cfg.cover_on_start);
     g_natural_on.store(cfg.show_natural_cover);
     g_range_on.store(cfg.range_on_start);
     g_rings_on.store(cfg.rings_on_start);
+    g_cam_pins_on.store(cfg.show_world_markers);
 }
 
 void reset_battle_state() {
@@ -503,12 +578,23 @@ void reset_battle_state() {
     for (auto& b : g_bookmarks) b = CameraBookmark{};
     g_rings_cached_valid = false;
     g_rings_cached.clear();
+    g_click_queue.clear();
     g_toast_text.clear();
     g_toast_ms = 0;
     g_snap = QolRenderSnapshot{};
 }
 
 void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool window_focused) {
+    g_last_hwnd.store(reinterpret_cast<HWND>(game_hwnd));
+    g_last_menu_open.store(menu_open);
+    g_last_focused.store(window_focused);
+
+    if (!window_focused || menu_open ||
+        (((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) &&
+         ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0))) {
+        g_ui_mouse_held.store(false);
+    }
+
     QolConfig cfg;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
@@ -524,6 +610,55 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     bool map_open = false;
     bool has_cam = seh_read_camera_and_map(intereff, vp, eye, &map_open);
 
+    const float sw = g_screen_w.load();
+    const float sh = g_screen_h.load();
+    float mouse_x = -1.0f, mouse_y = -1.0f;
+    float ndc_x = 0.0f, ndc_y = 0.0f;
+    bool has_cursor = false;
+    if (window_focused && !menu_open) {
+        has_cursor = read_cursor_scaled(game_hwnd, sw, sh, &mouse_x, &mouse_y, &ndc_x, &ndc_y);
+    }
+
+    // Drain queued UI button clicks on the main engine thread
+    if (cfg.show_toolbar && !menu_open) {
+        std::deque<UiClickEvent> clicks;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            clicks.swap(g_click_queue);
+        }
+        for (const auto& ev : clicks) {
+            auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load());
+            UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
+            switch (btn) {
+                case UiButtonId::Collapse: toggle_toolbar_collapsed(); break;
+                case UiButtonId::Cover:
+                    if (ev.right_click) toggle_natural_cover();
+                    else                toggle_cover();
+                    break;
+                case UiButtonId::Los:      toggle_rangefinder(); break;
+                case UiButtonId::Rings:    toggle_rings(); break;
+                case UiButtonId::Drawer:   toggle_panel(); break;
+                case UiButtonId::NatCover: toggle_natural_cover(); break;
+                case UiButtonId::CamPins:  toggle_cam_pins(); break;
+                case UiButtonId::CamJump1: case UiButtonId::CamJump2:
+                case UiButtonId::CamJump3: case UiButtonId::CamJump4: {
+                    int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamJump1);
+                    if (ev.right_click) save_bookmark_slot(intereff, idx, map_open);
+                    else                jump_bookmark_slot(intereff, idx, map_open);
+                    break;
+                }
+                case UiButtonId::CamSet1: case UiButtonId::CamSet2:
+                case UiButtonId::CamSet3: case UiButtonId::CamSet4: {
+                    int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamSet1);
+                    save_bookmark_slot(intereff, idx, map_open);
+                    break;
+                }
+                case UiButtonId::None:
+                default: break;
+            }
+        }
+    }
+
     // Edge-triggered hotkeys (focus-guarded, never active when menu is open)
     if (window_focused && !menu_open) {
         bool alt  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -537,7 +672,10 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         if (k_c && !g_prev_c) toggle_cover();
         if (k_r && !g_prev_r) toggle_rangefinder();
         if (k_g && !g_prev_g) toggle_rings();
-        if (k_q && !g_prev_q) toggle_panel();
+        if (k_q && !g_prev_q) {
+            if (g_toolbar_collapsed.load()) g_toolbar_collapsed.store(false);
+            toggle_panel();
+        }
 
         g_prev_c = k_c;
         g_prev_r = k_r;
@@ -548,41 +686,8 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
             for (int i = 0; i < 4; ++i) {
                 bool k_num = alt && ((GetAsyncKeyState('1' + i) & 0x8000) != 0);
                 if (k_num && !g_prev_num[i]) {
-                    if (map_open) {
-                        set_toast("CLOSE 2D MAP FOR CAMERA BOOKMARKS", true);
-                    } else if (ctrl) {
-                        CameraBookmark bm{};
-                        if (seh_save_gamecam_bookmark(intereff, &bm)) {
-                            {
-                                std::lock_guard<std::mutex> lk(g_mtx);
-                                g_bookmarks[i] = bm;
-                            }
-                            char msg[64];
-                            snprintf(msg, sizeof(msg), "SAVED CAM BOOKMARK %d", i + 1);
-                            set_toast(msg, false);
-                            LOG_INFO("Saved camera bookmark %d at (%.1f, %.1f, %.1f) h=%.1f",
-                                     i + 1, bm.x, bm.y, bm.z, bm.height);
-                        }
-                    } else {
-                        CameraBookmark bm{};
-                        {
-                            std::lock_guard<std::mutex> lk(g_mtx);
-                            bm = g_bookmarks[i];
-                        }
-                        if (!bm.saved) {
-                            char msg[64];
-                            snprintf(msg, sizeof(msg), "BOOKMARK %d NOT SET (CTRL+ALT+%d)", i + 1, i + 1);
-                            set_toast(msg, true);
-                        } else {
-                            float gy = bm.y;
-                            seh_get_ground_height(intereff, bm.x, bm.z, &gy);
-                            if (seh_restore_gamecam_bookmark(intereff, &bm, gy)) {
-                                char msg[64];
-                                snprintf(msg, sizeof(msg), "CAMERA -> BOOKMARK %d", i + 1);
-                                set_toast(msg, false);
-                            }
-                        }
-                    }
+                    if (ctrl) save_bookmark_slot(intereff, i, map_open);
+                    else      jump_bookmark_slot(intereff, i, map_open);
                 }
                 g_prev_num[i] = k_num;
             }
@@ -603,9 +708,15 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     next.range_on           = g_range_on.load();
     next.rings_on           = g_rings_on.load();
     next.bookmarks_enabled  = cfg.bookmarks_enabled;
-    next.show_world_markers = cfg.show_world_markers;
+    next.show_world_markers = g_cam_pins_on.load();
+    next.show_toolbar       = cfg.show_toolbar;
+    next.toolbar_collapsed  = g_toolbar_collapsed.load();
     next.show_legend        = cfg.show_legend;
     next.panel_open         = g_panel_open.load();
+    next.menu_open          = menu_open;
+    next.mouse_x            = mouse_x;
+    next.mouse_y            = mouse_y;
+    next.mouse_down         = g_ui_mouse_held.load();
 
     float cam_h = 0.0f;
     if (has_cam) {
@@ -616,13 +727,19 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         next.cam_height_m = cam_h;
     }
 
+    // Skip terrain raycasting when cursor is hovering our own UI toolbar/drawer
+    bool over_ui = false;
+    if (has_cursor && next.show_toolbar && !menu_open) {
+        auto lay = compute_toolbar_layout(sw, sh, next.toolbar_collapsed, next.panel_open);
+        over_ui = point_in_ui(lay, mouse_x, mouse_y);
+    }
+
     // Cursor terrain hit (needed if Cover Inspector or Rangefinder is ON)
     float cursor_hit[3] = {};
     bool  has_cursor_hit = false;
-    if (has_cam && !map_open && (next.cover_on || next.range_on)) {
+    if (has_cam && !map_open && has_cursor && !over_ui && (next.cover_on || next.range_on)) {
         float inv_vp[16] = {};
-        float ndc_x = 0.0f, ndc_y = 0.0f;
-        if (read_cursor_ndc(game_hwnd, &ndc_x, &ndc_y) && invert_mat4(vp, inv_vp)) {
+        if (invert_mat4(vp, inv_vp)) {
             has_cursor_hit = raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, ndc_x, ndc_y, cursor_hit);
         }
     }
@@ -740,11 +857,59 @@ QolRenderSnapshot get_render_snapshot() {
     return g_snap;
 }
 
-bool is_cover_on()         { return g_cover_on.load(); }
-bool is_natural_cover_on() { return g_natural_on.load(); }
-bool is_rangefinder_on()   { return g_range_on.load(); }
-bool is_rings_on()         { return g_rings_on.load(); }
-bool is_panel_open()       { return g_panel_open.load(); }
+void set_screen_dims(float sw, float sh) {
+    if (sw > 16.0f && sh > 16.0f) {
+        g_screen_w.store(sw);
+        g_screen_h.store(sh);
+    }
+}
+
+bool is_pointer_over_ui() {
+    if (!g_master_enabled.load() || !g_show_toolbar.load() ||
+        g_last_menu_open.load() || !g_last_focused.load()) {
+        return false;
+    }
+    HWND hwnd = g_last_hwnd.load();
+    float sw = g_screen_w.load();
+    float sh = g_screen_h.load();
+    float mx = -1.0f, my = -1.0f;
+    if (!read_cursor_scaled(hwnd, sw, sh, &mx, &my, nullptr, nullptr)) return false;
+    auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load());
+    return point_in_ui(lay, mx, my);
+}
+
+void on_ui_mouse_click(float client_x, float client_y, bool is_right_click) {
+    HWND hwnd = g_last_hwnd.load();
+    float sw = g_screen_w.load();
+    float sh = g_screen_h.load();
+    float sx = client_x, sy = client_y;
+    if (hwnd && IsWindow(hwnd)) {
+        RECT rc{};
+        if (GetClientRect(hwnd, &rc)) {
+            float cw = static_cast<float>(rc.right - rc.left);
+            float ch = static_cast<float>(rc.bottom - rc.top);
+            if (cw >= 16.0f && ch >= 16.0f) {
+                sx = client_x * (sw / cw);
+                sy = client_y * (sh / ch);
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (g_click_queue.size() < 16) {
+        g_click_queue.push_back({sx, sy, is_right_click});
+    }
+}
+
+void set_ui_mouse_held(bool held) { g_ui_mouse_held.store(held); }
+bool is_ui_mouse_held()           { return g_ui_mouse_held.load(); }
+
+bool is_cover_on()          { return g_cover_on.load(); }
+bool is_natural_cover_on()  { return g_natural_on.load(); }
+bool is_rangefinder_on()    { return g_range_on.load(); }
+bool is_rings_on()          { return g_rings_on.load(); }
+bool is_panel_open()        { return g_panel_open.load(); }
+bool is_cam_pins_on()       { return g_cam_pins_on.load(); }
+bool is_toolbar_collapsed() { return g_toolbar_collapsed.load(); }
 
 void toggle_cover() {
     bool v = !g_cover_on.load();
@@ -773,6 +938,18 @@ void toggle_rings() {
 void toggle_panel() {
     bool v = !g_panel_open.load();
     g_panel_open.store(v);
+}
+
+void toggle_cam_pins() {
+    bool v = !g_cam_pins_on.load();
+    g_cam_pins_on.store(v);
+    set_toast(v ? "CAM BOOKMARK PINS ON" : "CAM BOOKMARK PINS OFF", false);
+}
+
+void toggle_toolbar_collapsed() {
+    bool v = !g_toolbar_collapsed.load();
+    g_toolbar_collapsed.store(v);
+    if (v) g_panel_open.store(false);
 }
 
 } // namespace gtmf::qol
