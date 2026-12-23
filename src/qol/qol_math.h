@@ -247,4 +247,77 @@ inline LosEvaluation evaluate_terrain_los(const float unit_pos[3],
     return ev;
 }
 
+// =========================================================================
+// Diegetic Commander View Tether & Compass Azimuth
+// =========================================================================
+
+struct Vec2XZ {
+    float x = 0.0f;
+    float z = 0.0f;
+};
+
+struct CommanderClampResult {
+    bool  active         = false;
+    bool  tether_clamped = false;
+    bool  alt_clamped    = false;
+    float out_x          = 0.0f;
+    float out_z          = 0.0f;
+    float out_h          = 0.0f;
+    float nearest_dist_m = 0.0f;
+};
+
+inline CommanderClampResult clamp_commander_camera(float cam_x, float cam_z, float cam_h,
+                                                   const std::vector<Vec2XZ>& friendly_pts,
+                                                   float max_radius_m, float max_altitude_m) {
+    CommanderClampResult res{};
+    res.out_x = cam_x;
+    res.out_z = cam_z;
+    res.out_h = cam_h;
+    if (friendly_pts.empty() || max_radius_m <= 1.0f || max_altitude_m <= 1.0f) {
+        return res;
+    }
+    res.active = true;
+
+    size_t best_idx = 0;
+    float best_d2 = 1e30f;
+    for (size_t i = 0; i < friendly_pts.size(); ++i) {
+        float dx = cam_x - friendly_pts[i].x;
+        float dz = cam_z - friendly_pts[i].z;
+        float d2 = dx * dx + dz * dz;
+        if (d2 < best_d2) {
+            best_d2  = d2;
+            best_idx = i;
+        }
+    }
+
+    float dist = sqrtf(best_d2);
+    res.nearest_dist_m = dist;
+    if (dist > max_radius_m && dist > 1e-4f) {
+        float scale = max_radius_m / dist;
+        res.out_x = friendly_pts[best_idx].x + (cam_x - friendly_pts[best_idx].x) * scale;
+        res.out_z = friendly_pts[best_idx].z + (cam_z - friendly_pts[best_idx].z) * scale;
+        res.tether_clamped = true;
+    }
+
+    if (cam_h > max_altitude_m) {
+        res.out_h       = max_altitude_m;
+        res.alt_clamped = true;
+    }
+    return res;
+}
+
+inline float compute_azimuth_deg(float fx, float fz) {
+    // +Z = North (0 deg), +X = East (90 deg) in GTMF world space
+    float deg = atan2f(fx, fz) * (180.0f / kPi);
+    while (deg < 0.0f) deg += 360.0f;
+    while (deg >= 360.0f) deg -= 360.0f;
+    return deg;
+}
+
+inline const char* azimuth_cardinal(float deg) {
+    static const char* kCardinals[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    int idx = static_cast<int>((deg + 22.5f) / 45.0f) & 7;
+    return kCardinals[idx];
+}
+
 } // namespace gtmf::qol

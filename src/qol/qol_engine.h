@@ -1,5 +1,6 @@
 #pragma once
 #include "qol_math.h"
+#include "qol_features.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,6 +28,20 @@ struct QolConfig {
 
     bool     bookmarks_enabled   = true;
     bool     show_world_markers  = true;
+
+    bool     cmd_view_on_start   = false;
+    float    cmd_tether_radius_m = 45.0f;
+    float    cmd_max_altitude_m  = 12.0f;
+    float    cmd_strict_radius_m = 18.0f;
+    float    cmd_strict_alt_m    = 6.0f;
+
+    bool     feed_on_start       = true;
+    float    feed_duration_sec   = 14.0f;
+
+    bool     comms_on_start      = false;
+
+    bool     optics_on_start     = true;
+    int      optics_style        = 0;
 };
 
 struct WorldPt {
@@ -81,6 +96,29 @@ struct QolRenderSnapshot {
     bool           show_world_markers  = true;
     CameraBookmark bookmarks[4];
 
+    // Diegetic Commander View
+    bool     cmd_view_on         = false;
+    bool     cmd_strict          = false;
+    bool     cmd_tether_active   = false;
+    bool     cmd_tether_clamped  = false;
+    float    cmd_radius_m        = 45.0f;
+
+    // Battle Event Feed
+    bool                   feed_on       = true;
+    float                  feed_dur_sec  = 14.0f;
+    std::vector<FeedEvent> feed_events;
+
+    // Command-Link Visualizer
+    bool                      comms_on   = false;
+    std::vector<CommLinkEdge> comm_links;
+    std::vector<WorldPt>      hq_positions;
+
+    // Historical WW2 Binocular Reticle
+    bool     optics_on      = true;
+    int      optics_style   = 0;
+    uint32_t binoc_mode     = 0;
+    float    cam_azimuth_deg = 0.0f;
+
     // UI / Toolbar / Legend / Toast
     bool        show_toolbar      = true;
     bool        toolbar_collapsed = false;
@@ -117,6 +155,11 @@ bool is_rings_on();
 bool is_panel_open();
 bool is_cam_pins_on();
 bool is_toolbar_collapsed();
+bool is_comms_on();
+bool is_optics_on();
+bool is_cmd_view_on();
+bool is_cmd_strict();
+bool is_feed_on();
 
 void toggle_cover();
 void toggle_natural_cover();
@@ -125,5 +168,10 @@ void toggle_rings();
 void toggle_panel();
 void toggle_cam_pins();
 void toggle_toolbar_collapsed();
+void toggle_comms();
+void toggle_optics();
+void toggle_cmd_view();
+void toggle_cmd_strict();
+void toggle_feed();
 
 } // namespace gtmf::qol

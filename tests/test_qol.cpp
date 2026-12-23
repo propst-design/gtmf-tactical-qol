@@ -1,4 +1,5 @@
 #include "../src/qol/qol_math.h"
+#include "../src/qol/qol_features.h"
 #include "../src/qol/qol_ui_layout.h"
 #include "../src/common/hook.h"
 #include "../src/common/log.h"
@@ -228,15 +229,20 @@ int test_ui_layout_and_hit_testing() {
         CHECK(hit_test_button(col, col.btn_collapse.x + 5.0f, col.btn_collapse.y + 5.0f) == UiButtonId::Collapse);
         CHECK(hit_test_button(col, 10.0f, 10.0f) == UiButtonId::None);
 
-        // Expanded + Drawer open: inside GTMF safe margins
-        auto exp = compute_toolbar_layout(sw, sh, false, true);
+        // Expanded + Drawer open + 4 Feed rows: inside GTMF safe margins, zero overlap
+        auto exp = compute_toolbar_layout(sw, sh, false, true, 4);
         CHECK(!exp.collapsed);
         CHECK(exp.drawer_open);
+        CHECK(exp.feed_row_count == 4);
         CHECK(exp.toolbar_bounds.x >= 184.0f);
         CHECK(exp.toolbar_bounds.x + exp.toolbar_bounds.w <= sw - 60.0f);
         CHECK(exp.drawer_bounds.y + exp.drawer_bounds.h <= sh - 130.0f);
+        CHECK(exp.feed_bounds.x >= 184.0f);
+        CHECK(exp.feed_bounds.x + exp.feed_bounds.w < exp.toolbar_bounds.x);
+        CHECK(exp.feed_bounds.y + exp.feed_bounds.h <= sh - 130.0f);
         CHECK(point_in_ui(exp, exp.btn_cover.x + 4.0f, exp.btn_cover.y + 4.0f));
         CHECK(point_in_ui(exp, exp.btn_cam_set[3].x + 4.0f, exp.btn_cam_set[3].y + 4.0f));
+        CHECK(point_in_ui(exp, exp.btn_feed[2].x + 10.0f, exp.btn_feed[2].y + 10.0f));
         CHECK(!point_in_ui(exp, 100.0f, 100.0f));
 
         auto center_of = [](const UiRect& r, float* ox, float* oy) {
@@ -244,13 +250,17 @@ int test_ui_layout_and_hit_testing() {
             *oy = r.y + r.h * 0.5f;
         };
         struct { UiRect r; UiButtonId id; } cases[] = {
-            {exp.btn_collapse, UiButtonId::Collapse},
-            {exp.btn_cover,    UiButtonId::Cover},
-            {exp.btn_los,      UiButtonId::Los},
-            {exp.btn_rings,    UiButtonId::Rings},
-            {exp.btn_drawer,   UiButtonId::Drawer},
-            {exp.btn_nat_cover,UiButtonId::NatCover},
-            {exp.btn_cam_pins, UiButtonId::CamPins},
+            {exp.btn_collapse,    UiButtonId::Collapse},
+            {exp.btn_cover,       UiButtonId::Cover},
+            {exp.btn_los,         UiButtonId::Los},
+            {exp.btn_rings,       UiButtonId::Rings},
+            {exp.btn_comms,       UiButtonId::Comms},
+            {exp.btn_drawer,      UiButtonId::Drawer},
+            {exp.btn_nat_cover,   UiButtonId::NatCover},
+            {exp.btn_cam_pins,    UiButtonId::CamPins},
+            {exp.btn_optics,      UiButtonId::Optics},
+            {exp.btn_cmd_view,    UiButtonId::CmdView},
+            {exp.btn_battle_feed, UiButtonId::BattleFeed},
             {exp.btn_cam_jump[0], UiButtonId::CamJump1},
             {exp.btn_cam_jump[1], UiButtonId::CamJump2},
             {exp.btn_cam_jump[2], UiButtonId::CamJump3},
@@ -259,6 +269,10 @@ int test_ui_layout_and_hit_testing() {
             {exp.btn_cam_set[1],  UiButtonId::CamSet2},
             {exp.btn_cam_set[2],  UiButtonId::CamSet3},
             {exp.btn_cam_set[3],  UiButtonId::CamSet4},
+            {exp.btn_feed[0],     UiButtonId::FeedRow0},
+            {exp.btn_feed[1],     UiButtonId::FeedRow1},
+            {exp.btn_feed[2],     UiButtonId::FeedRow2},
+            {exp.btn_feed[3],     UiButtonId::FeedRow3},
         };
         for (const auto& c : cases) {
             float cx = 0.0f, cy = 0.0f;
@@ -267,6 +281,85 @@ int test_ui_layout_and_hit_testing() {
         }
     }
     printf("  [PASS] test_ui_layout_and_hit_testing\n");
+    return 0;
+}
+
+int test_commander_view_clamping() {
+    ++g_tests_run;
+    std::vector<Vec2XZ> empty;
+    auto r0 = clamp_commander_camera(100.0f, 200.0f, 80.0f, empty, 45.0f, 12.0f);
+    CHECK(!r0.active && !r0.tether_clamped && !r0.alt_clamped);
+
+    std::vector<Vec2XZ> pts = {{0.0f, 0.0f}, {100.0f, 0.0f}};
+    auto r_in = clamp_commander_camera(10.0f, 10.0f, 8.0f, pts, 45.0f, 12.0f);
+    CHECK(r_in.active && !r_in.tether_clamped && !r_in.alt_clamped);
+
+    auto r_out = clamp_commander_camera(160.0f, 0.0f, 25.0f, pts, 45.0f, 12.0f);
+    CHECK(r_out.active && r_out.tether_clamped && r_out.alt_clamped);
+    CHECK(fabsf(r_out.out_x - 145.0f) < 0.01f);
+    CHECK(fabsf(r_out.out_z - 0.0f) < 0.01f);
+    CHECK(fabsf(r_out.out_h - 12.0f) < 0.01f);
+
+    printf("  [PASS] test_commander_view_clamping\n");
+    return 0;
+}
+
+int test_battle_feed_tracker() {
+    ++g_tests_run;
+    BattleFeedTracker tr;
+    std::vector<UnitTrackSnapshot> units;
+    UnitTrackSnapshot tank{0x100, true, true, true, 0, true, false, false, 10.0f, 5.0f, 20.0f, 0, 0};
+    UnitTrackSnapshot sq{0x200, true, false, true, 8, false, false, false, 30.0f, 5.0f, 40.0f, 0x300, 1};
+    units.push_back(tank);
+    units.push_back(sq);
+
+    // Warm-up baseline (t=1000..2500): zero alerts emitted
+    tr.update(units, 1000);
+    tr.update(units, 2500);
+    CHECK(tr.active_events(2500).empty());
+
+    // Post-warmup (t=3500): tank immobilized, squad loses 3 men, new enemy tank appears
+    units[0].veh_immob = true;
+    units[1].live_men = 5;
+    units.push_back({0x900, false, true, true, 0, true, false, false, 200.0f, 5.0f, 200.0f, 0, -1});
+    tr.update(units, 3500);
+    auto ev1 = tr.active_events(3500);
+    CHECK(ev1.size() == 3);
+
+    // Cooldown prevents duplicate squad loss spam at t=5000, while vehicle KO triggers Critical
+    units[0].veh_alive = false;
+    units[1].live_men = 3; // within 8s cooldown
+    tr.update(units, 5000);
+    auto ev2 = tr.active_events(5000);
+    CHECK(ev2.size() == 4);
+    CHECK(ev2[0].sev == FeedSeverity::Critical);
+    CHECK(tr.has_latest());
+
+    printf("  [PASS] test_battle_feed_tracker\n");
+    return 0;
+}
+
+int test_comm_link_and_azimuth() {
+    ++g_tests_run;
+    std::vector<UnitTrackSnapshot> units;
+    units.push_back({0x300, true, false, true, 4, false, false, false, 0.0f, 0.0f, 0.0f, 0, 0});
+    units.push_back({0x200, true, false, true, 8, false, false, false, 50.0f, 0.0f, 0.0f, 0x300, 2});
+    units.push_back({0x220, true, false, true, 8, false, false, false, 90.0f, 0.0f, 0.0f, 0x300, -1});
+
+    std::vector<CommLinkEdge> edges;
+    std::vector<uint32_t> hqs;
+    build_comm_links(units, edges, hqs);
+    CHECK(edges.size() == 2);
+    CHECK(edges[0].in_comms == true);
+    CHECK(edges[1].in_comms == false);
+    CHECK(hqs.size() == 1 && hqs[0] == 0x300);
+
+    CHECK(fabsf(compute_azimuth_deg(0.0f, 1.0f) - 0.0f) < 0.1f);
+    CHECK(strcmp(azimuth_cardinal(0.0f), "N") == 0);
+    CHECK(fabsf(compute_azimuth_deg(1.0f, 0.0f) - 90.0f) < 0.1f);
+    CHECK(strcmp(azimuth_cardinal(90.0f), "E") == 0);
+
+    printf("  [PASS] test_comm_link_and_azimuth\n");
     return 0;
 }
 
@@ -290,6 +383,9 @@ int main() {
     if (test_cover_classification_and_dedup() != 0) return 1;
     if (test_hook_chaining() != 0) return 1;
     if (test_ui_layout_and_hit_testing() != 0) return 1;
+    if (test_commander_view_clamping() != 0) return 1;
+    if (test_battle_feed_tracker() != 0) return 1;
+    if (test_comm_link_and_azimuth() != 0) return 1;
     if (test_plugin_dll_load() != 0) return 1;
     printf("All %d test suites PASSED.\n", g_tests_run);
     return 0;

@@ -26,12 +26,21 @@ constexpr size_t INTERF_OFF_SELECT    = 0x270; // i_select*
 constexpr size_t INTERF_OFF_DIVISIONS = 0x290; // i_divisions*
 constexpr size_t INTERF_OFF_LANDBASE  = 0x2A0; // i_landbase*
 constexpr size_t INTERF_OFF_TRENCHER  = 0x2A8; // i_trencher*
+constexpr size_t INTERF_OFF_GAMESPEC  = 0x2B8; // i_gamespec*
+constexpr size_t INTERF_OFF_BINOC     = 0xE80; // uint32_t binoc mode (0=off, 1/2=active)
 
+constexpr size_t TRENCHER_OFF_GAMESPEC  = 0x1D8;
 constexpr size_t TRENCHER_OFF_GRID_INV  = 0x170;
 constexpr size_t TRENCHER_OFF_GRID_OFF  = 0x180;
 constexpr size_t TRENCHER_OFF_GRID_MAX  = 0x190;
 constexpr size_t TRENCHER_OFF_GRID_BASE = 0x340;
 constexpr size_t TRENCHER_OFF_DISABLED  = 0x25428;
+
+constexpr size_t DIVUNIT_OFF_VEH        = 0x40;
+constexpr size_t DIVUNIT_OFF_SIDE       = 0x60;
+constexpr size_t DIVUNIT_OFF_FLAGS      = 0x3A8;
+constexpr size_t DIVUNIT_OFF_VEH_ALT    = 0x3B0;
+constexpr size_t DIVUNIT_OFF_PARENT_H   = 0x2A80;
 
 constexpr size_t GAMECAM_OFF_YAW      = 0x1F0;
 constexpr size_t GAMECAM_OFF_PITCH    = 0x1F4;
@@ -59,6 +68,11 @@ std::atomic<bool> g_cam_pins_on{true};
 std::atomic<bool> g_toolbar_collapsed{false};
 std::atomic<bool> g_show_toolbar{true};
 std::atomic<bool> g_master_enabled{true};
+std::atomic<bool> g_comms_on{false};
+std::atomic<bool> g_optics_on{true};
+std::atomic<bool> g_cmd_view_on{false};
+std::atomic<bool> g_cmd_strict{false};
+std::atomic<bool> g_feed_on{true};
 
 std::atomic<float> g_screen_w{1280.0f};
 std::atomic<float> g_screen_h{720.0f};
@@ -74,6 +88,24 @@ struct UiClickEvent {
 };
 std::deque<UiClickEvent> g_click_queue;
 
+BattleFeedTracker         g_feed_tracker;
+std::vector<CommLinkEdge> g_cached_comm_links;
+std::vector<WorldPt>      g_cached_hq_pos;
+std::vector<Vec2XZ>       g_cached_friendly_xz;
+uint64_t                  g_last_unit_poll_ms = 0;
+
+// Edge-triggered hotkey previous states
+bool g_prev_c = false;
+bool g_prev_r = false;
+bool g_prev_g = false;
+bool g_prev_q = false;
+bool g_prev_l = false;
+bool g_prev_f = false;
+bool g_prev_m = false;
+bool g_prev_o = false;
+bool g_prev_j = false;
+bool g_prev_num[4] = {};
+
 CameraBookmark g_bookmarks[4];
 std::string    g_toast_text;
 bool           g_toast_warn = false;
@@ -87,12 +119,7 @@ std::vector<RangeRing> g_rings_cached;
 // Latest double-buffered snapshot for D3D11 PrePresent
 QolRenderSnapshot g_snap;
 
-// Edge-triggered hotkey previous states
-bool g_prev_c = false;
-bool g_prev_r = false;
-bool g_prev_g = false;
-bool g_prev_q = false;
-bool g_prev_num[4] = {};
+// Edge-triggered hotkey previous states (moved above)
 
 void set_toast(const std::string& text, bool warn) {
     std::lock_guard<std::mutex> lk(g_mtx);
@@ -465,6 +492,150 @@ static bool seh_restore_gamecam_bookmark(void* intereff, const CameraBookmark* b
     }
 }
 
+static bool seh_get_player_side(void* intereff, uint32_t* out_side) {
+    __try {
+        if (!intereff || !out_side) return false;
+        auto base = reinterpret_cast<uintptr_t>(intereff);
+        void* gs = *reinterpret_cast<void**>(base + INTERF_OFF_GAMESPEC);
+        if (!gs) {
+            void* tr = *reinterpret_cast<void**>(base + INTERF_OFF_TRENCHER);
+            if (tr) gs = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(tr) + TRENCHER_OFF_GAMESPEC);
+        }
+        if (!gs) return false;
+        auto vt = *reinterpret_cast<void***>(gs);
+        using GetInfo_t = uint8_t*(__fastcall*)(void*);
+        uint8_t* info = reinterpret_cast<GetInfo_t>(vt[0x28 / 8])(gs);
+        if (!info) return false;
+        *out_side = *reinterpret_cast<uint32_t*>(info + 0x90);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static uint32_t seh_collect_unit_snapshots(void* intereff, uint32_t player_side,
+                                             UnitTrackSnapshot* out_buf, uint32_t cap) {
+    __try {
+        if (!intereff || !out_buf || cap == 0) return 0;
+        void* divs = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_DIVISIONS);
+        if (!divs) return 0;
+        auto dvt = *reinterpret_cast<void***>(divs);
+
+        using GetHandles_t = void*(__fastcall*)(void*);
+        using GetDivUnit_t = uint8_t*(__fastcall*)(void*, uint32_t);
+        using GetMembers_t = void*(__fastcall*)(void*, uint32_t, uint32_t, uint32_t);
+        using GetLink_t    = int32_t(__fastcall*)(void*, uint32_t);
+        using GetPos_t     = const float*(__fastcall*)(void*);
+        using IsFlag_t     = uint8_t(__fastcall*)(void*);
+
+        void* harr = reinterpret_cast<GetHandles_t>(dvt[0x88 / 8])(divs);
+        if (!harr) return 0;
+        const uint32_t* hptr = *reinterpret_cast<const uint32_t* const*>(harr);
+        uint32_t hcnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(harr) + 0x0C);
+        if (!hptr || hcnt == 0 || hcnt > 2048) return 0;
+
+        auto get_du      = reinterpret_cast<GetDivUnit_t>(dvt[0x58 / 8]);
+        auto get_members = reinterpret_cast<GetMembers_t>(dvt[0x60 / 8]);
+        auto get_link    = reinterpret_cast<GetLink_t>(dvt[0x218 / 8]);
+
+        uint32_t out_n = 0;
+        for (uint32_t i = 0; i < hcnt && out_n < cap; ++i) {
+            uint32_t h = hptr[i] & ~0x1Fu;
+            if (!h) continue;
+            uint8_t* du = get_du(divs, h);
+            if (!du) continue;
+
+            uint32_t side     = *reinterpret_cast<const uint32_t*>(du + DIVUNIT_OFF_SIDE);
+            uint32_t flags3a8 = *reinterpret_cast<const uint32_t*>(du + DIVUNIT_OFF_FLAGS);
+            uint32_t parent_h = *reinterpret_cast<const uint32_t*>(du + DIVUNIT_OFF_PARENT_H) & ~0x1Fu;
+
+            UnitTrackSnapshot snap{};
+            snap.handle      = h;
+            snap.is_friendly = (side == player_side);
+            snap.active      = (flags3a8 & 1u) != 0;
+            snap.parent_h    = parent_h;
+            snap.link_state  = snap.is_friendly ? get_link(divs, h) : -1;
+
+            void* veh = *reinterpret_cast<void**>(du + DIVUNIT_OFF_VEH);
+            if (!veh) veh = *reinterpret_cast<void**>(du + DIVUNIT_OFF_VEH_ALT);
+            if (veh) {
+                snap.is_vehicle = true;
+                auto vvt = *reinterpret_cast<void***>(veh);
+                snap.veh_alive   = reinterpret_cast<IsFlag_t>(vvt[0xD0 / 8])(veh) != 0;
+                snap.veh_immob   = reinterpret_cast<IsFlag_t>(vvt[0x238 / 8])(veh) != 0;
+                snap.veh_gun_out = reinterpret_cast<IsFlag_t>(vvt[0x368 / 8])(veh) != 0;
+                const float* p = reinterpret_cast<GetPos_t>(vvt[0x58 / 8])(veh);
+                if (p && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+                    snap.x = p[0]; snap.y = p[1]; snap.z = p[2];
+                }
+            } else {
+                snap.is_vehicle = false;
+                void* marr = get_members(divs, h, 1, 0);
+                if (marr) {
+                    void* const* ptrs = *reinterpret_cast<void* const* const*>(marr);
+                    uint32_t cnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(marr) + 0x0C);
+                    if (ptrs && cnt > 0 && cnt <= 256) {
+                        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                        uint32_t live = 0;
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            void* s = ptrs[k];
+                            if (!s) continue;
+                            auto svt = *reinterpret_cast<void***>(s);
+                            if (!reinterpret_cast<IsFlag_t>(svt[0xD0 / 8])(s)) continue;
+                            const float* p = reinterpret_cast<GetPos_t>(svt[0x58 / 8])(s);
+                            if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                            sx += p[0]; sy += p[1]; sz += p[2];
+                            ++live;
+                        }
+                        snap.live_men = live;
+                        if (live > 0) {
+                            float inv = 1.0f / static_cast<float>(live);
+                            snap.x = sx * inv; snap.y = sy * inv; snap.z = sz * inv;
+                        }
+                    }
+                }
+            }
+
+            out_buf[out_n++] = snap;
+        }
+        return out_n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static uint32_t seh_read_binoc_mode(void* intereff) {
+    __try {
+        if (!intereff) return 0;
+        return *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_BINOC);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool seh_apply_commander_clamp(void* intereff, float tx, float tz, float th,
+                                      bool clamp_pos, bool clamp_alt, float ground_y) {
+    __try {
+        if (!intereff) return false;
+        void* gc = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_GAMECAM);
+        if (!gc) return false;
+        auto* base = reinterpret_cast<uint8_t*>(gc);
+        if (clamp_pos) {
+            float* gp = reinterpret_cast<float*>(base + GAMECAM_OFF_GROUND);
+            gp[0] = tx;
+            gp[1] = std::isfinite(ground_y) ? ground_y : gp[1];
+            gp[2] = tz;
+            memset(base + GAMECAM_OFF_VEL1, 0, 32);
+        }
+        if (clamp_alt) {
+            *reinterpret_cast<float*>(base + GAMECAM_OFF_HEIGHT) = th;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool read_cursor_scaled(void* game_hwnd, float sw, float sh, float* out_sx, float* out_sy,
                         float* out_ndc_x, float* out_ndc_y) {
     HWND hwnd = reinterpret_cast<HWND>(game_hwnd);
@@ -531,6 +702,30 @@ void jump_bookmark_slot(void* intereff, int slot_idx, bool map_open) {
     }
 }
 
+void jump_to_world_pos(void* intereff, float wx, float wy, float wz, bool map_open, const char* toast_label) {
+    if (map_open) {
+        set_toast("CLOSE 2D MAP TO JUMP TO ALERT", true);
+        return;
+    }
+    CameraBookmark cur{};
+    if (!seh_save_gamecam_bookmark(intereff, &cur)) {
+        cur.yaw    = 0.0f;
+        cur.pitch  = 0.65f;
+        cur.height = 45.0f;
+    }
+    cur.saved = true;
+    cur.x = wx;
+    cur.y = wy;
+    cur.z = wz;
+    if (cur.height < 28.0f) cur.height = 42.0f;
+    if (cur.height > 140.0f) cur.height = 85.0f;
+    float gy = wy;
+    seh_get_ground_height(intereff, wx, wz, &gy);
+    if (seh_restore_gamecam_bookmark(intereff, &cur, gy) && toast_label) {
+        set_toast(toast_label, false);
+    }
+}
+
 } // namespace
 
 void load_config(const char* ini_path_utf8) {
@@ -557,6 +752,20 @@ void load_config(const char* ini_path_utf8) {
 
         cfg.bookmarks_enabled  = GetPrivateProfileIntA("bookmarks", "enabled", 1, ini_path_utf8) != 0;
         cfg.show_world_markers = GetPrivateProfileIntA("bookmarks", "show_world_markers", 1, ini_path_utf8) != 0;
+
+        cfg.cmd_view_on_start   = GetPrivateProfileIntA("commander_view", "enabled_on_start", 0, ini_path_utf8) != 0;
+        cfg.cmd_tether_radius_m = (std::max)(10.0f, (std::min)(500.0f, read_ini_float("commander_view", "tether_radius_m", 45.0f, ini_path_utf8)));
+        cfg.cmd_max_altitude_m  = (std::max)(3.0f,  (std::min)(100.0f, read_ini_float("commander_view", "max_altitude_m", 12.0f, ini_path_utf8)));
+        cfg.cmd_strict_radius_m = (std::max)(5.0f,  (std::min)(200.0f, read_ini_float("commander_view", "strict_radius_m", 18.0f, ini_path_utf8)));
+        cfg.cmd_strict_alt_m    = (std::max)(2.0f,  (std::min)(50.0f,  read_ini_float("commander_view", "strict_altitude_m", 6.0f, ini_path_utf8)));
+
+        cfg.feed_on_start       = GetPrivateProfileIntA("feed", "enabled_on_start", 1, ini_path_utf8) != 0;
+        cfg.feed_duration_sec   = (std::max)(4.0f, (std::min)(60.0f, read_ini_float("feed", "event_duration_sec", 14.0f, ini_path_utf8)));
+
+        cfg.comms_on_start      = GetPrivateProfileIntA("comms", "enabled_on_start", 0, ini_path_utf8) != 0;
+
+        cfg.optics_on_start     = GetPrivateProfileIntA("optics", "enabled_on_start", 1, ini_path_utf8) != 0;
+        cfg.optics_style        = GetPrivateProfileIntA("optics", "style", 0, ini_path_utf8);
     }
 
     {
@@ -571,6 +780,10 @@ void load_config(const char* ini_path_utf8) {
     g_range_on.store(cfg.range_on_start);
     g_rings_on.store(cfg.rings_on_start);
     g_cam_pins_on.store(cfg.show_world_markers);
+    g_cmd_view_on.store(cfg.cmd_view_on_start);
+    g_feed_on.store(cfg.feed_on_start);
+    g_comms_on.store(cfg.comms_on_start);
+    g_optics_on.store(cfg.optics_on_start);
 }
 
 void reset_battle_state() {
@@ -579,6 +792,11 @@ void reset_battle_state() {
     g_rings_cached_valid = false;
     g_rings_cached.clear();
     g_click_queue.clear();
+    g_feed_tracker.reset();
+    g_cached_comm_links.clear();
+    g_cached_hq_pos.clear();
+    g_cached_friendly_xz.clear();
+    g_last_unit_poll_ms = 0;
     g_toast_text.clear();
     g_toast_ms = 0;
     g_snap = QolRenderSnapshot{};
@@ -619,6 +837,46 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         has_cursor = read_cursor_scaled(game_hwnd, sw, sh, &mouse_x, &mouse_y, &ndc_x, &ndc_y);
     }
 
+    // Poll division snapshots at ~5 Hz for Battle Feed, Command Links, and Commander View tether
+    const uint64_t now_ms = GetTickCount64();
+    std::vector<FeedEvent> active_feed;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (now_ms - g_last_unit_poll_ms >= 200) {
+            g_last_unit_poll_ms = now_ms;
+            uint32_t player_side = 0;
+            if (seh_get_player_side(intereff, &player_side)) {
+                std::vector<UnitTrackSnapshot> units(512);
+                uint32_t un = seh_collect_unit_snapshots(intereff, player_side, units.data(), 512);
+                units.resize(un);
+
+                g_feed_tracker.update(units, now_ms);
+
+                std::vector<uint32_t> hq_handles;
+                build_comm_links(units, g_cached_comm_links, hq_handles);
+                g_cached_hq_pos.clear();
+                for (uint32_t hq_h : hq_handles) {
+                    for (const auto& u : units) {
+                        if (u.handle == hq_h) {
+                            g_cached_hq_pos.push_back({u.x, u.y, u.z});
+                            break;
+                        }
+                    }
+                }
+
+                g_cached_friendly_xz.clear();
+                for (const auto& u : units) {
+                    if (u.is_friendly && u.active && (u.is_vehicle ? u.veh_alive : u.live_men > 0)) {
+                        g_cached_friendly_xz.push_back({u.x, u.z});
+                    }
+                }
+            }
+        }
+        if (g_feed_on.load()) {
+            active_feed = g_feed_tracker.active_events(now_ms, cfg.feed_duration_sec, 4);
+        }
+    }
+
     // Drain queued UI button clicks on the main engine thread
     if (cfg.show_toolbar && !menu_open) {
         std::deque<UiClickEvent> clicks;
@@ -627,7 +885,8 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
             clicks.swap(g_click_queue);
         }
         for (const auto& ev : clicks) {
-            auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load());
+            auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(),
+                                              static_cast<int>(active_feed.size()));
             UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
             switch (btn) {
                 case UiButtonId::Collapse: toggle_toolbar_collapsed(); break;
@@ -635,11 +894,18 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                     if (ev.right_click) toggle_natural_cover();
                     else                toggle_cover();
                     break;
-                case UiButtonId::Los:      toggle_rangefinder(); break;
-                case UiButtonId::Rings:    toggle_rings(); break;
-                case UiButtonId::Drawer:   toggle_panel(); break;
-                case UiButtonId::NatCover: toggle_natural_cover(); break;
-                case UiButtonId::CamPins:  toggle_cam_pins(); break;
+                case UiButtonId::Los:        toggle_rangefinder(); break;
+                case UiButtonId::Rings:      toggle_rings(); break;
+                case UiButtonId::Comms:      toggle_comms(); break;
+                case UiButtonId::Drawer:     toggle_panel(); break;
+                case UiButtonId::NatCover:   toggle_natural_cover(); break;
+                case UiButtonId::CamPins:    toggle_cam_pins(); break;
+                case UiButtonId::Optics:     toggle_optics(); break;
+                case UiButtonId::CmdView:
+                    if (ev.right_click) toggle_cmd_strict();
+                    else                toggle_cmd_view();
+                    break;
+                case UiButtonId::BattleFeed: toggle_feed(); break;
                 case UiButtonId::CamJump1: case UiButtonId::CamJump2:
                 case UiButtonId::CamJump3: case UiButtonId::CamJump4: {
                     int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamJump1);
@@ -651,6 +917,15 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                 case UiButtonId::CamSet3: case UiButtonId::CamSet4: {
                     int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamSet1);
                     save_bookmark_slot(intereff, idx, map_open);
+                    break;
+                }
+                case UiButtonId::FeedRow0: case UiButtonId::FeedRow1:
+                case UiButtonId::FeedRow2: case UiButtonId::FeedRow3: {
+                    size_t fidx = static_cast<size_t>(static_cast<int>(btn) - static_cast<int>(UiButtonId::FeedRow0));
+                    if (fidx < active_feed.size()) {
+                        jump_to_world_pos(intereff, active_feed[fidx].x, active_feed[fidx].y,
+                                          active_feed[fidx].z, map_open, "CAMERA -> ALERT");
+                    }
                     break;
                 }
                 case UiButtonId::None:
@@ -668,19 +943,37 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         bool k_r = alt && !ctrl && ((GetAsyncKeyState('R') & 0x8000) != 0);
         bool k_g = alt && !ctrl && ((GetAsyncKeyState('G') & 0x8000) != 0);
         bool k_q = alt && !ctrl && ((GetAsyncKeyState('Q') & 0x8000) != 0);
+        bool k_l = alt && !ctrl && ((GetAsyncKeyState('L') & 0x8000) != 0);
+        bool k_f = alt && !ctrl && ((GetAsyncKeyState('F') & 0x8000) != 0);
+        bool k_m = alt && !ctrl && ((GetAsyncKeyState('M') & 0x8000) != 0);
+        bool k_o = alt && !ctrl && ((GetAsyncKeyState('O') & 0x8000) != 0);
+        bool k_j = alt && !ctrl && ((GetAsyncKeyState('J') & 0x8000) != 0);
 
         if (k_c && !g_prev_c) toggle_cover();
         if (k_r && !g_prev_r) toggle_rangefinder();
         if (k_g && !g_prev_g) toggle_rings();
+        if (k_l && !g_prev_l) toggle_comms();
+        if (k_f && !g_prev_f) toggle_feed();
+        if (k_m && !g_prev_m) toggle_cmd_view();
+        if (k_o && !g_prev_o) toggle_optics();
         if (k_q && !g_prev_q) {
             if (g_toolbar_collapsed.load()) g_toolbar_collapsed.store(false);
             toggle_panel();
         }
+        if (k_j && !g_prev_j) {
+            FeedEvent lat{};
+            bool has_lat = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                has_lat = g_feed_tracker.has_latest();
+                if (has_lat) lat = g_feed_tracker.latest_event();
+            }
+            if (has_lat) jump_to_world_pos(intereff, lat.x, lat.y, lat.z, map_open, "CAMERA -> LATEST ALERT");
+            else         set_toast("NO BATTLE ALERTS YET", true);
+        }
 
-        g_prev_c = k_c;
-        g_prev_r = k_r;
-        g_prev_g = k_g;
-        g_prev_q = k_q;
+        g_prev_c = k_c; g_prev_r = k_r; g_prev_g = k_g; g_prev_q = k_q;
+        g_prev_l = k_l; g_prev_f = k_f; g_prev_m = k_m; g_prev_o = k_o; g_prev_j = k_j;
 
         if (cfg.bookmarks_enabled) {
             for (int i = 0; i < 4; ++i) {
@@ -694,7 +987,32 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         }
     } else {
         g_prev_c = g_prev_r = g_prev_g = g_prev_q = false;
+        g_prev_l = g_prev_f = g_prev_m = g_prev_o = g_prev_j = false;
         for (bool& b : g_prev_num) b = false;
+    }
+
+    // Apply Diegetic Commander View tether (3D camera only, disabled when 2D map open)
+    bool cmd_on     = g_cmd_view_on.load();
+    bool cmd_strict = g_cmd_strict.load();
+    float cmd_rad   = cmd_strict ? cfg.cmd_strict_radius_m : cfg.cmd_tether_radius_m;
+    float cmd_alt   = cmd_strict ? cfg.cmd_strict_alt_m    : cfg.cmd_max_altitude_m;
+    CommanderClampResult cmd_res{};
+    if (cmd_on && has_cam && !map_open) {
+        CameraBookmark cur_cam{};
+        if (seh_save_gamecam_bookmark(intereff, &cur_cam)) {
+            std::vector<Vec2XZ> pts;
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                pts = g_cached_friendly_xz;
+            }
+            cmd_res = clamp_commander_camera(cur_cam.x, cur_cam.z, cur_cam.height, pts, cmd_rad, cmd_alt);
+            if (cmd_res.active && (cmd_res.tether_clamped || cmd_res.alt_clamped)) {
+                float gy = cur_cam.y;
+                if (cmd_res.tether_clamped) seh_get_ground_height(intereff, cmd_res.out_x, cmd_res.out_z, &gy);
+                seh_apply_commander_clamp(intereff, cmd_res.out_x, cmd_res.out_z, cmd_res.out_h,
+                                          cmd_res.tether_clamped, cmd_res.alt_clamped, gy);
+            }
+        }
     }
 
     // Build snapshot data
@@ -718,6 +1036,43 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     next.mouse_y            = mouse_y;
     next.mouse_down         = g_ui_mouse_held.load();
 
+    next.cmd_view_on        = cmd_on;
+    next.cmd_strict         = cmd_strict;
+    next.cmd_tether_active  = cmd_res.active;
+    next.cmd_tether_clamped = cmd_res.tether_clamped || cmd_res.alt_clamped;
+    next.cmd_radius_m       = cmd_rad;
+
+    next.feed_on            = g_feed_on.load();
+    next.feed_dur_sec       = cfg.feed_duration_sec;
+    next.feed_events        = active_feed;
+
+    next.comms_on           = g_comms_on.load();
+    next.optics_on          = g_optics_on.load();
+    next.optics_style       = cfg.optics_style;
+    next.binoc_mode         = (has_cam && !map_open) ? seh_read_binoc_mode(intereff) : 0;
+
+    if (has_cam && next.optics_on && next.binoc_mode != 0) {
+        float inv_vp[16] = {};
+        if (invert_mat4(vp, inv_vp)) {
+            auto unp0 = [&](float nz, float p[3]) -> bool {
+                float x = nz * inv_vp[8] + inv_vp[12];
+                float z = nz * inv_vp[10] + inv_vp[14];
+                float w = nz * inv_vp[11] + inv_vp[15];
+                if (fabsf(w) < 1e-8f) return false;
+                p[0] = x / w; p[1] = 0.0f; p[2] = z / w;
+                return std::isfinite(p[0]) && std::isfinite(p[2]);
+            };
+            float pa[3], pb[3];
+            if (unp0(0.05f, pa) && unp0(0.95f, pb)) {
+                float cwa = pa[0]*vp[3] + pa[2]*vp[11] + vp[15];
+                float cwb = pb[0]*vp[3] + pb[2]*vp[11] + vp[15];
+                float fx = (cwb < cwa) ? (pa[0] - pb[0]) : (pb[0] - pa[0]);
+                float fz = (cwb < cwa) ? (pa[2] - pb[2]) : (pb[2] - pa[2]);
+                next.cam_azimuth_deg = compute_azimuth_deg(fx, fz);
+            }
+        }
+    }
+
     float cam_h = 0.0f;
     if (has_cam) {
         float gy = eye[1];
@@ -727,10 +1082,11 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         next.cam_height_m = cam_h;
     }
 
-    // Skip terrain raycasting when cursor is hovering our own UI toolbar/drawer
+    // Skip terrain raycasting when cursor is hovering our own UI toolbar/drawer/feed
     bool over_ui = false;
     if (has_cursor && next.show_toolbar && !menu_open) {
-        auto lay = compute_toolbar_layout(sw, sh, next.toolbar_collapsed, next.panel_open);
+        auto lay = compute_toolbar_layout(sw, sh, next.toolbar_collapsed, next.panel_open,
+                                          static_cast<int>(active_feed.size()));
         over_ui = point_in_ui(lay, mouse_x, mouse_y);
     }
 
@@ -833,10 +1189,14 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         }
     }
 
-    // 3. Copy bookmarks & toast into snapshot
+    // 3. Copy bookmarks, comms, & toast into snapshot
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         for (int i = 0; i < 4; ++i) next.bookmarks[i] = g_bookmarks[i];
+        if (next.comms_on) {
+            next.comm_links   = g_cached_comm_links;
+            next.hq_positions = g_cached_hq_pos;
+        }
         if (!g_toast_text.empty()) {
             float age = static_cast<float>(GetTickCount64() - g_toast_ms) * 0.001f;
             if (age < 2.8f) {
@@ -874,7 +1234,12 @@ bool is_pointer_over_ui() {
     float sh = g_screen_h.load();
     float mx = -1.0f, my = -1.0f;
     if (!read_cursor_scaled(hwnd, sw, sh, &mx, &my, nullptr, nullptr)) return false;
-    auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load());
+    int feed_n = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        feed_n = static_cast<int>(g_snap.feed_events.size());
+    }
+    auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(), feed_n);
     return point_in_ui(lay, mx, my);
 }
 
@@ -910,6 +1275,11 @@ bool is_rings_on()          { return g_rings_on.load(); }
 bool is_panel_open()        { return g_panel_open.load(); }
 bool is_cam_pins_on()       { return g_cam_pins_on.load(); }
 bool is_toolbar_collapsed() { return g_toolbar_collapsed.load(); }
+bool is_comms_on()          { return g_comms_on.load(); }
+bool is_optics_on()         { return g_optics_on.load(); }
+bool is_cmd_view_on()       { return g_cmd_view_on.load(); }
+bool is_cmd_strict()        { return g_cmd_strict.load(); }
+bool is_feed_on()           { return g_feed_on.load(); }
 
 void toggle_cover() {
     bool v = !g_cover_on.load();
@@ -950,6 +1320,37 @@ void toggle_toolbar_collapsed() {
     bool v = !g_toolbar_collapsed.load();
     g_toolbar_collapsed.store(v);
     if (v) g_panel_open.store(false);
+}
+
+void toggle_comms() {
+    bool v = !g_comms_on.load();
+    g_comms_on.store(v);
+    set_toast(v ? "COMMAND LINKS ON" : "COMMAND LINKS OFF", false);
+}
+
+void toggle_optics() {
+    bool v = !g_optics_on.load();
+    g_optics_on.store(v);
+    set_toast(v ? "BINOCULAR RETICLE ON" : "BINOCULAR RETICLE OFF", false);
+}
+
+void toggle_cmd_view() {
+    bool v = !g_cmd_view_on.load();
+    g_cmd_view_on.store(v);
+    set_toast(v ? (g_cmd_strict.load() ? "COMMANDER VIEW ON (STRICT)" : "COMMANDER VIEW ON") : "COMMANDER VIEW OFF", false);
+}
+
+void toggle_cmd_strict() {
+    bool v = !g_cmd_strict.load();
+    g_cmd_strict.store(v);
+    if (!g_cmd_view_on.load()) g_cmd_view_on.store(true);
+    set_toast(v ? "COMMANDER VIEW: STRICT TETHER" : "COMMANDER VIEW: STANDARD TETHER", false);
+}
+
+void toggle_feed() {
+    bool v = !g_feed_on.load();
+    g_feed_on.store(v);
+    set_toast(v ? "BATTLE EVENT FEED ON" : "BATTLE EVENT FEED OFF", false);
 }
 
 } // namespace gtmf::qol
