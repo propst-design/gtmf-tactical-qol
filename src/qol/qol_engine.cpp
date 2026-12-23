@@ -41,6 +41,7 @@ constexpr size_t DIVUNIT_OFF_SIDE       = 0x60;
 constexpr size_t DIVUNIT_OFF_FLAGS      = 0x3A8;
 constexpr size_t DIVUNIT_OFF_VEH_ALT    = 0x3B0;
 constexpr size_t DIVUNIT_OFF_PARENT_H   = 0x2A80;
+constexpr size_t TECHN_OFF_VIS_TIMER    = 0x75C; // float written by i_visman via vt[0x398] (adv_game!0x19FAAC)
 
 constexpr size_t GAMECAM_OFF_YAW      = 0x1F0;
 constexpr size_t GAMECAM_OFF_PITCH    = 0x1F4;
@@ -70,6 +71,7 @@ std::atomic<bool> g_show_toolbar{true};
 std::atomic<bool> g_master_enabled{true};
 std::atomic<bool> g_comms_on{false};
 std::atomic<bool> g_optics_on{true};
+std::atomic<int>  g_optics_style{0};
 std::atomic<bool> g_cmd_view_on{false};
 std::atomic<bool> g_cmd_strict{false};
 std::atomic<bool> g_feed_on{true};
@@ -563,13 +565,22 @@ static uint32_t seh_collect_unit_snapshots(void* intereff, uint32_t player_side,
                 auto vvt = *reinterpret_cast<void***>(veh);
                 snap.veh_alive   = reinterpret_cast<IsFlag_t>(vvt[0xD0 / 8])(veh) != 0;
                 snap.veh_immob   = reinterpret_cast<IsFlag_t>(vvt[0x238 / 8])(veh) != 0;
-                snap.veh_gun_out = reinterpret_cast<IsFlag_t>(vvt[0x368 / 8])(veh) != 0;
+                // NOTE: vt[0x368] compares [veh+0x3A44] >= 60.0f (verified adv_physic!0x180131A10)
+                // and is NOT gun-disabled. Leave false until the true weapon-damage slot is verified.
+                snap.veh_gun_out = false;
+                if (snap.is_friendly) {
+                    snap.is_spotted = true;
+                } else {
+                    float vis_t = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(veh) + TECHN_OFF_VIS_TIMER);
+                    snap.is_spotted = std::isfinite(vis_t) && vis_t > 0.05f;
+                }
                 const float* p = reinterpret_cast<GetPos_t>(vvt[0x58 / 8])(veh);
                 if (p && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
                     snap.x = p[0]; snap.y = p[1]; snap.z = p[2];
                 }
             } else {
                 snap.is_vehicle = false;
+                snap.is_spotted = snap.is_friendly;
                 void* marr = get_members(divs, h, 1, 0);
                 if (marr) {
                     void* const* ptrs = *reinterpret_cast<void* const* const*>(marr);
@@ -765,7 +776,8 @@ void load_config(const char* ini_path_utf8) {
         cfg.comms_on_start      = GetPrivateProfileIntA("comms", "enabled_on_start", 0, ini_path_utf8) != 0;
 
         cfg.optics_on_start     = GetPrivateProfileIntA("optics", "enabled_on_start", 1, ini_path_utf8) != 0;
-        cfg.optics_style        = GetPrivateProfileIntA("optics", "style", 0, ini_path_utf8);
+        int ost                 = GetPrivateProfileIntA("optics", "style", 0, ini_path_utf8);
+        cfg.optics_style        = (ost >= 0 && ost <= 3) ? ost : 0;
     }
 
     {
@@ -784,6 +796,7 @@ void load_config(const char* ini_path_utf8) {
     g_feed_on.store(cfg.feed_on_start);
     g_comms_on.store(cfg.comms_on_start);
     g_optics_on.store(cfg.optics_on_start);
+    g_optics_style.store(cfg.optics_style);
 }
 
 void reset_battle_state() {
@@ -900,7 +913,10 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                 case UiButtonId::Drawer:     toggle_panel(); break;
                 case UiButtonId::NatCover:   toggle_natural_cover(); break;
                 case UiButtonId::CamPins:    toggle_cam_pins(); break;
-                case UiButtonId::Optics:     toggle_optics(); break;
+                case UiButtonId::Optics:
+                    if (ev.right_click) cycle_optics_style();
+                    else                toggle_optics();
+                    break;
                 case UiButtonId::CmdView:
                     if (ev.right_click) toggle_cmd_strict();
                     else                toggle_cmd_view();
@@ -1048,7 +1064,7 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
 
     next.comms_on           = g_comms_on.load();
     next.optics_on          = g_optics_on.load();
-    next.optics_style       = cfg.optics_style;
+    next.optics_style       = g_optics_style.load();
     next.binoc_mode         = (has_cam && !map_open) ? seh_read_binoc_mode(intereff) : 0;
 
     if (has_cam && next.optics_on && next.binoc_mode != 0) {
@@ -1331,7 +1347,24 @@ void toggle_comms() {
 void toggle_optics() {
     bool v = !g_optics_on.load();
     g_optics_on.store(v);
-    set_toast(v ? "BINOCULAR RETICLE ON" : "BINOCULAR RETICLE OFF", false);
+    set_toast(v ? "OPTICAL RETICLE ON" : "OPTICAL RETICLE OFF", false);
+}
+
+int get_optics_style() {
+    return g_optics_style.load();
+}
+
+void cycle_optics_style() {
+    static const char* kNames[4] = {
+        "OPTICS: DIENSTGLAS 6x30",
+        "OPTICS: SOVIET B6x30",
+        "OPTICS: TZF 9b / 12",
+        "OPTICS: TMFD-7 / PT-4-7",
+    };
+    int next = (g_optics_style.load() + 1) % 4;
+    g_optics_style.store(next);
+    if (!g_optics_on.load()) g_optics_on.store(true);
+    set_toast(kNames[next], false);
 }
 
 void toggle_cmd_view() {

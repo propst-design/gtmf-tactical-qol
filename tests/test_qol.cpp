@@ -308,23 +308,34 @@ int test_battle_feed_tracker() {
     ++g_tests_run;
     BattleFeedTracker tr;
     std::vector<UnitTrackSnapshot> units;
-    UnitTrackSnapshot tank{0x100, true, true, true, 0, true, false, false, 10.0f, 5.0f, 20.0f, 0, 0};
-    UnitTrackSnapshot sq{0x200, true, false, true, 8, false, false, false, 30.0f, 5.0f, 40.0f, 0x300, 1};
+    UnitTrackSnapshot tank{0x100, true, true, true, 0, true, false, false, 10.0f, 5.0f, 20.0f, 0, 0, true};
+    UnitTrackSnapshot sq{0x200, true, false, true, 8, false, false, false, 30.0f, 5.0f, 40.0f, 0x300, 1, true};
+    // Unspotted enemy armor present from battle start MUST NOT be swallowed during warmup
+    UnitTrackSnapshot hidden_enemy{0x880, false, true, true, 0, true, false, false, 150.0f, 5.0f, 150.0f, 0, -1, false};
     units.push_back(tank);
     units.push_back(sq);
+    units.push_back(hidden_enemy);
 
     // Warm-up baseline (t=1000..2500): zero alerts emitted
     tr.update(units, 1000);
     tr.update(units, 2500);
     CHECK(tr.active_events(2500).empty());
 
-    // Post-warmup (t=3500): tank immobilized, squad loses 3 men, new enemy tank appears
+    // Post-warmup (t=3500): tank immobilized, squad loses 3 men, unspotted reinforcement arrives
     units[0].veh_immob = true;
     units[1].live_men = 5;
-    units.push_back({0x900, false, true, true, 0, true, false, false, 200.0f, 5.0f, 200.0f, 0, -1});
+    units.push_back({0x900, false, true, true, 0, true, false, false, 200.0f, 5.0f, 200.0f, 0, -1, false});
     tr.update(units, 3500);
     auto ev1 = tr.active_events(3500);
-    CHECK(ev1.size() == 3);
+    // Only immobilized + heavy losses (NO contact leak for unspotted enemies!)
+    CHECK(ev1.size() == 2);
+
+    // Now the battle-start enemy becomes spotted through fog of war -> MUST fire CONTACT!
+    units[2].is_spotted = true;
+    tr.update(units, 4000);
+    auto ev_spot = tr.active_events(4000);
+    CHECK(ev_spot.size() == 3);
+    CHECK(ev_spot[0].sev == FeedSeverity::Contact);
 
     // Cooldown prevents duplicate squad loss spam at t=5000, while vehicle KO triggers Critical
     units[0].veh_alive = false;
@@ -334,6 +345,10 @@ int test_battle_feed_tracker() {
     CHECK(ev2.size() == 4);
     CHECK(ev2[0].sev == FeedSeverity::Critical);
     CHECK(tr.has_latest());
+
+    // Same enemy spotted again later MUST NOT duplicate alert
+    tr.update(units, 6000);
+    CHECK(tr.active_events(6000).size() == 4);
 
     printf("  [PASS] test_battle_feed_tracker\n");
     return 0;

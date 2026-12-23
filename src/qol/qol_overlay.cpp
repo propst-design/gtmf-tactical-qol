@@ -76,63 +76,177 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
         d->push_line(x0, y0, x1, y1, t, col_r, col_g, col_b, col_a);
     };
 
-    // Horizontal 5-mil / 10-mil Strichplatte graduation ticks (-40..+40 mils, open center +-4 mils)
-    for (int m = -40; m <= 40; m += 5) {
-        if (m >= -5 && m <= 5) continue;
-        float px = cx + static_cast<float>(m) * mil_px;
-        float th = (m % 10 == 0) ? 10.0f : 5.5f;
-        draw_etched_line(px, cy - th, px, cy + th, (m % 10 == 0) ? 1.6f : 1.1f);
-        if (m % 10 == 0) {
-            char num[8];
-            snprintf(num, sizeof(num), "%d", abs(m));
-            d->push_text(px - 5.0f, cy + th + 4.0f, 0.85f, num, 0.10f, 0.12f, 0.10f, 0.80f);
+    const char* style_name = "DIENSTGLAS 6x30";
+    if (style == 2) {
+        // German Zeiss TZF 9b / 12 tank gunner sight: 7-triangle stadiametric rangefinder + range arc
+        style_name = "TZF 9b / 12";
+        const float tri_base_y = cy;
+        const float main_h     = mil_px * 3.8f;
+        const float main_w     = mil_px * 2.1f;
+        const float side_h     = mil_px * 1.9f;
+        const float side_w     = mil_px * 1.05f;
+        // Central aiming triangle (apex right at screen center)
+        draw_etched_line(cx - main_w, tri_base_y + main_h, cx, tri_base_y, 1.8f);
+        draw_etched_line(cx + main_w, tri_base_y + main_h, cx, tri_base_y, 1.8f);
+        draw_etched_line(cx - main_w, tri_base_y + main_h, cx + main_w, tri_base_y + main_h, 1.5f);
+        // 3 flanking triangles each side at 4-mil Strich intervals
+        for (int s = -3; s <= 3; ++s) {
+            if (s == 0) continue;
+            float tx = cx + static_cast<float>(s) * (4.0f * mil_px);
+            draw_etched_line(tx - side_w, tri_base_y + side_h, tx, tri_base_y, 1.3f);
+            draw_etched_line(tx + side_w, tri_base_y + side_h, tx, tri_base_y, 1.3f);
+            draw_etched_line(tx - side_w, tri_base_y + side_h, tx + side_w, tri_base_y + side_h, 1.1f);
         }
-    }
-    draw_etched_line(cx - 42.0f * mil_px, cy, cx - 5.0f * mil_px, cy, 1.3f);
-    draw_etched_line(cx + 5.0f * mil_px, cy, cx + 42.0f * mil_px, cy, 1.3f);
+        // Outer horizontal baseline ticks (-32..+32 mils)
+        draw_etched_line(cx - 34.0f * mil_px, cy, cx - 14.0f * mil_px, cy, 1.4f);
+        draw_etched_line(cx + 14.0f * mil_px, cy, cx + 34.0f * mil_px, cy, 1.4f);
+        for (int m = -30; m <= 30; m += 4) {
+            if (m >= -12 && m <= 12) continue;
+            float px = cx + static_cast<float>(m) * mil_px;
+            float th = (abs(m) % 8 == 0) ? 7.0f : 4.0f;
+            draw_etched_line(px, cy - th, px, cy + th, 1.1f);
+        }
+        // Outer subtle circular sight vignette ring + top range drum ticks
+        const float ring_r = (std::min)(sw, sh) * 0.40f;
+        const int segs = 48;
+        for (int i = 0; i < segs; ++i) {
+            float a0 = (static_cast<float>(i) / segs) * 6.2831853f;
+            float a1 = (static_cast<float>(i + 1) / segs) * 6.2831853f;
+            draw_etched_line(cx + cosf(a0) * ring_r, cy + sinf(a0) * ring_r,
+                             cx + cosf(a1) * ring_r, cy + sinf(a1) * ring_r, 1.2f);
+        }
+        // Range drum scale along upper-left arc (PzGr 39 / 400..1600m)
+        const char* dlbls[5] = {"4", "8", "12", "16", "20"};
+        for (int i = 0; i < 5; ++i) {
+            float ang = -2.35f + static_cast<float>(i) * 0.34f;
+            float r0 = ring_r - 12.0f, r1 = ring_r - 2.0f;
+            draw_etched_line(cx + cosf(ang) * r0, cy + sinf(ang) * r0,
+                             cx + cosf(ang) * r1, cy + sinf(ang) * r1, 1.4f);
+            d->push_text(cx + cosf(ang) * (r0 - 16.0f) - 6.0f,
+                         cy + sinf(ang) * (r0 - 16.0f) - 4.0f,
+                         0.85f, dlbls[i], 0.12f, 0.14f, 0.12f, 0.85f);
+        }
+    } else if (style == 3) {
+        // Soviet TMFD-7 / PT-4-7 tank gunner sight: sharp cross + AP/HE ballistic ladder + 2.7m stadia
+        style_name = "TMFD-7 / PT-4-7";
+        draw_etched_line(cx - 38.0f * mil_px, cy, cx - 3.0f * mil_px, cy, 1.5f);
+        draw_etched_line(cx + 3.0f * mil_px, cy, cx + 38.0f * mil_px, cy, 1.5f);
+        draw_etched_line(cx, cy - 22.0f * mil_px, cx, cy - 3.0f * mil_px, 1.5f);
+        draw_etched_line(cx, cy + 3.0f * mil_px, cx, cy + 30.0f * mil_px, 1.5f);
+        // Horizontal deflection ticks (-30..+30 mils)
+        for (int m = -30; m <= 30; m += 5) {
+            if (m == 0) continue;
+            float px = cx + static_cast<float>(m) * mil_px;
+            float th = (m % 10 == 0) ? 9.0f : 5.0f;
+            draw_etched_line(px, cy - th, px, cy + th, 1.2f);
+            if (m % 10 == 0) {
+                char num[8];
+                snprintf(num, sizeof(num), "%d", abs(m));
+                d->push_text(px - 6.0f, cy - th - 12.0f, 0.85f, num, 0.10f, 0.12f, 0.10f, 0.82f);
+            }
+        }
+        // Central AP / HE ballistic drop ladder (400 / 800 / 1200 / 1600 / 2000m)
+        const char* blbls[5] = {"4", "8", "12", "16", "20"};
+        for (int i = 0; i < 5; ++i) {
+            float dy = cy + (static_cast<float>(i + 1) * 5.2f) * mil_px;
+            float tw = (i % 2 == 0) ? 14.0f : 9.0f;
+            draw_etched_line(cx - tw, dy, cx + tw, dy, 1.2f);
+            d->push_text(cx + tw + 4.0f, dy - 4.0f, 0.82f, blbls[i], 0.10f, 0.12f, 0.10f, 0.82f);
+        }
+        // Central aiming point (small hollow chevron)
+        draw_etched_line(cx - 4.5f, cy + 5.0f, cx, cy, 1.4f);
+        draw_etched_line(cx + 4.5f, cy + 5.0f, cx, cy, 1.4f);
+    } else if (style == 1) {
+        // Style 1 = Soviet B6x30 binoculars (distinct tysyachnye mil-grid: 0-5-10-20-30-40 H, vertical drop scale)
+        style_name = "B6x30";
+        draw_etched_line(cx - 42.0f * mil_px, cy, cx - 2.5f * mil_px, cy, 1.5f);
+        draw_etched_line(cx + 2.5f * mil_px, cy, cx + 42.0f * mil_px, cy, 1.5f);
+        for (int m = -40; m <= 40; m += 5) {
+            if (m == 0) continue;
+            float px = cx + static_cast<float>(m) * mil_px;
+            float th = (m % 10 == 0) ? 12.0f : 6.0f;
+            draw_etched_line(px, cy - th * 0.4f, px, cy + th, (m % 10 == 0) ? 1.6f : 1.1f);
+            if (m % 10 == 0) {
+                char num[8];
+                snprintf(num, sizeof(num), "%d", abs(m) / 10);
+                d->push_text(px - 3.5f, cy + th + 4.0f, 0.88f, num, 0.10f, 0.12f, 0.10f, 0.84f);
+            }
+        }
+        // Asymmetric Soviet vertical scale (taller downward drop ladder for artillery correction)
+        draw_etched_line(cx, cy - 18.0f * mil_px, cx, cy - 2.5f * mil_px, 1.4f);
+        draw_etched_line(cx, cy + 2.5f * mil_px, cx, cy + 32.0f * mil_px, 1.4f);
+        for (int m = -15; m <= 30; m += 5) {
+            if (m == 0) continue;
+            float py = cy + static_cast<float>(m) * mil_px;
+            float tw = (m % 10 == 0) ? 11.0f : 5.5f;
+            draw_etched_line(cx - tw, py, cx + tw, py, (m % 10 == 0) ? 1.5f : 1.1f);
+            if (m > 0 && m % 10 == 0) {
+                char num[8];
+                snprintf(num, sizeof(num), "%d", m / 10);
+                d->push_text(cx + tw + 4.0f, py - 4.0f, 0.84f, num, 0.10f, 0.12f, 0.10f, 0.84f);
+            }
+        }
+        // Tiny center dot cross
+        draw_etched_line(cx - 2.0f, cy, cx + 2.0f, cy, 1.4f);
+        draw_etched_line(cx, cy - 2.0f, cx, cy + 2.0f, 1.4f);
+    } else {
+        // Style 0 = German Dienstglas 6x30 Strichplatte + 2.7m stadiametric rangefinder
+        style_name = "DIENSTGLAS 6x30";
+        for (int m = -40; m <= 40; m += 5) {
+            if (m >= -5 && m <= 5) continue;
+            float px = cx + static_cast<float>(m) * mil_px;
+            float th = (m % 10 == 0) ? 10.0f : 5.5f;
+            draw_etched_line(px, cy - th, px, cy + th, (m % 10 == 0) ? 1.6f : 1.1f);
+            if (m % 10 == 0) {
+                char num[8];
+                snprintf(num, sizeof(num), "%d", abs(m));
+                d->push_text(px - 5.0f, cy + th + 4.0f, 0.85f, num, 0.10f, 0.12f, 0.10f, 0.80f);
+            }
+        }
+        draw_etched_line(cx - 42.0f * mil_px, cy, cx - 5.0f * mil_px, cy, 1.3f);
+        draw_etched_line(cx + 5.0f * mil_px, cy, cx + 42.0f * mil_px, cy, 1.3f);
 
-    // Vertical mil ticks
-    for (int m = -25; m <= 25; m += 5) {
-        if (m >= -5 && m <= 5) continue;
-        float py = cy + static_cast<float>(m) * mil_px;
-        float tw = (m % 10 == 0) ? 9.0f : 5.0f;
-        draw_etched_line(cx - tw, py, cx + tw, py, (m % 10 == 0) ? 1.5f : 1.1f);
-    }
-    draw_etched_line(cx, cy - 27.0f * mil_px, cx, cy - 5.0f * mil_px, 1.3f);
-    draw_etched_line(cx, cy + 5.0f * mil_px, cx, cy + 27.0f * mil_px, 1.3f);
+        for (int m = -25; m <= 25; m += 5) {
+            if (m >= -5 && m <= 5) continue;
+            float py = cy + static_cast<float>(m) * mil_px;
+            float tw = (m % 10 == 0) ? 9.0f : 5.0f;
+            draw_etched_line(cx - tw, py, cx + tw, py, (m % 10 == 0) ? 1.5f : 1.1f);
+        }
+        draw_etched_line(cx, cy - 27.0f * mil_px, cx, cy - 5.0f * mil_px, 1.3f);
+        draw_etched_line(cx, cy + 5.0f * mil_px, cx, cy + 27.0f * mil_px, 1.3f);
 
-    // Center aiming chevron / fine cross
-    draw_etched_line(cx - 4.0f, cy, cx - 1.5f, cy, 1.2f);
-    draw_etched_line(cx + 1.5f, cy, cx + 4.0f, cy, 1.2f);
-    draw_etched_line(cx, cy - 4.0f, cx, cy - 1.5f, 1.2f);
-    draw_etched_line(cx, cy + 1.5f, cx, cy + 4.0f, 1.2f);
+        draw_etched_line(cx - 4.0f, cy, cx - 1.5f, cy, 1.2f);
+        draw_etched_line(cx + 1.5f, cy, cx + 4.0f, cy, 1.2f);
+        draw_etched_line(cx, cy - 4.0f, cx, cy - 1.5f, 1.2f);
+        draw_etched_line(cx, cy + 1.5f, cx, cy + 4.0f, 1.2f);
 
-    // Stadiametric 2.7m tank-height rangefinder curve (bottom-right quadrant)
-    const float sx0 = cx + 18.0f * mil_px;
-    const float sy0 = cy + 22.0f * mil_px;
-    const float ranges_m[4] = {400.0f, 600.0f, 1000.0f, 1500.0f};
-    const char* rlbls[4]    = {"4", "6", "10", "15"};
-    const float step_w = 18.0f;
-    draw_etched_line(sx0, sy0, sx0 + step_w * 3.4f, sy0, 1.3f);
-    for (int i = 0; i < 4; ++i) {
-        float x = sx0 + static_cast<float>(i) * step_w;
-        float h_mils = (2.7f / ranges_m[i]) * 1000.0f;
-        float h_px   = h_mils * mil_px;
-        draw_etched_line(x, sy0, x, sy0 - h_px, 1.3f);
-        d->push_text(x - 3.0f, sy0 + 4.0f, 0.85f, rlbls[i], 0.10f, 0.12f, 0.10f, 0.82f);
-        if (i + 1 < 4) {
-            float nx = sx0 + static_cast<float>(i + 1) * step_w;
-            float nh = (2.7f / ranges_m[i + 1]) * 1000.0f * mil_px;
-            draw_etched_line(x, sy0 - h_px, nx, sy0 - nh, 1.3f);
+        // Stadiametric 2.7m tank-height rangefinder curve (bottom-right quadrant)
+        const float sx0 = cx + 18.0f * mil_px;
+        const float sy0 = cy + 22.0f * mil_px;
+        const float ranges_m[4] = {400.0f, 600.0f, 1000.0f, 1500.0f};
+        const char* rlbls[4]    = {"4", "6", "10", "15"};
+        const float step_w = 18.0f;
+        draw_etched_line(sx0, sy0, sx0 + step_w * 3.4f, sy0, 1.3f);
+        for (int i = 0; i < 4; ++i) {
+            float x = sx0 + static_cast<float>(i) * step_w;
+            float h_mils = (2.7f / ranges_m[i]) * 1000.0f;
+            float h_px   = h_mils * mil_px;
+            draw_etched_line(x, sy0, x, sy0 - h_px, 1.3f);
+            d->push_text(x - 3.0f, sy0 + 4.0f, 0.85f, rlbls[i], 0.10f, 0.12f, 0.10f, 0.82f);
+            if (i + 1 < 4) {
+                float nx = sx0 + static_cast<float>(i + 1) * step_w;
+                float nh = (2.7f / ranges_m[i + 1]) * 1000.0f * mil_px;
+                draw_etched_line(x, sy0 - h_px, nx, sy0 - nh, 1.3f);
+            }
         }
     }
 
     // Top-center live compass azimuth pill
-    char az_txt[48];
+    char az_txt[56];
     snprintf(az_txt, sizeof(az_txt), "%s %03d DEG | %s",
              qol::azimuth_cardinal(azimuth_deg),
              static_cast<int>(azimuth_deg + 0.5f) % 360,
-             (style == 1) ? "B6x30" : "DIENSTGLAS 6x30");
+             style_name);
     d->push_pill_tag(cx, 54.0f, 1.00f, az_txt, 0.94f, 0.76f, 0.28f, 0.92f);
 }
 
@@ -517,7 +631,7 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                 d->push_text(db.x + 10.0f, db.y + db.h - 32.0f, 0.86f,
                              "ALT+C/R/G/L/F/M/O | ALT+J JUMP ALERT", 0.68f, 0.74f, 0.68f, 0.86f);
                 d->push_text(db.x + 10.0f, db.y + db.h - 18.0f, 0.86f,
-                             "CAMS: CTRL+ALT+1..4 SAVE | R-CMD: STRICT", 0.68f, 0.74f, 0.68f, 0.86f);
+                             "R-OPTICS: STYLE | R-CMD: STRICT", 0.68f, 0.74f, 0.68f, 0.86f);
             }
         }
     }

@@ -22,6 +22,7 @@ struct UnitTrackSnapshot {
     float    z           = 0.0f;
     uint32_t parent_h    = 0;
     int32_t  link_state  = -1;
+    bool     is_spotted  = false; // enemy fog-of-war check (veh+0x75C > 0.05s); true for friendlies
 };
 
 enum class FeedSeverity : uint8_t {
@@ -67,14 +68,14 @@ public:
 
             if (!warmed_up) {
                 prev_[u.handle] = u;
-                if (!u.is_friendly && u.is_vehicle && u.veh_alive) {
+                if (!u.is_friendly && u.is_vehicle && u.veh_alive && u.is_spotted) {
                     seen_enemy_veh_[u.handle] = true;
                 }
                 continue;
             }
 
-            // 1. New enemy armor contact
-            if (!u.is_friendly && u.is_vehicle && u.veh_alive && u.active) {
+            // 1. New enemy armor contact (ONLY when genuinely spotted through fog of war)
+            if (!u.is_friendly && u.is_vehicle && u.veh_alive && u.active && u.is_spotted) {
                 if (seen_enemy_veh_.find(u.handle) == seen_enemy_veh_.end()) {
                     seen_enemy_veh_[u.handle] = true;
                     push_event(FeedSeverity::Contact, "CONTACT: ENEMY ARMOR", u.x, u.y, u.z, now_ms);
