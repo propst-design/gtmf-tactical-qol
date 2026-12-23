@@ -1,0 +1,778 @@
+#include "qol_engine.h"
+#include "../common/log.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
+namespace gtmf::qol {
+
+namespace {
+
+// Verified GRAVITECH3 6.02 i_intereff / subsystem offsets
+constexpr size_t INTERF_OFF_CAMERA    = 0x1F8; // i_camera*
+constexpr size_t INTERF_OFF_GAMECAM   = 0x228; // i_gamecam*
+constexpr size_t INTERF_OFF_MAPEFF    = 0x258; // i_mapeff*
+constexpr size_t INTERF_OFF_SELECT    = 0x270; // i_select*
+constexpr size_t INTERF_OFF_DIVISIONS = 0x290; // i_divisions*
+constexpr size_t INTERF_OFF_LANDBASE  = 0x2A0; // i_landbase*
+constexpr size_t INTERF_OFF_TRENCHER  = 0x2A8; // i_trencher*
+
+constexpr size_t TRENCHER_OFF_GRID_INV  = 0x170;
+constexpr size_t TRENCHER_OFF_GRID_OFF  = 0x180;
+constexpr size_t TRENCHER_OFF_GRID_MAX  = 0x190;
+constexpr size_t TRENCHER_OFF_GRID_BASE = 0x340;
+constexpr size_t TRENCHER_OFF_DISABLED  = 0x25428;
+
+constexpr size_t GAMECAM_OFF_YAW      = 0x1F0;
+constexpr size_t GAMECAM_OFF_PITCH    = 0x1F4;
+constexpr size_t GAMECAM_OFF_GROUND   = 0x200; // float[4]
+constexpr size_t GAMECAM_OFF_VEL1     = 0x190; // float[4] (0x190..0x1BF = 3x vec4)
+constexpr size_t GAMECAM_OFF_VEL2     = 0x230; // float[4] (0x230..0x24F = 2x vec4)
+constexpr size_t GAMECAM_OFF_HEIGHT   = 0x3DC;
+constexpr size_t GAMECAM_OFF_MODE433  = 0x433;
+constexpr size_t GAMECAM_OFF_FLAG450  = 0x450;
+constexpr size_t GAMECAM_OFF_FLAG4A8  = 0x4A8;
+
+constexpr int   kLosSampleCount   = 48;
+constexpr int   kRingSegments     = 48;
+constexpr float kRingRadii[4]     = {250.0f, 500.0f, 1000.0f, 1500.0f};
+
+std::mutex g_mtx;
+QolConfig  g_cfg;
+
+std::atomic<bool> g_cover_on{false};
+std::atomic<bool> g_natural_on{true};
+std::atomic<bool> g_range_on{false};
+std::atomic<bool> g_rings_on{true};
+std::atomic<bool> g_panel_open{false};
+
+CameraBookmark g_bookmarks[4];
+std::string    g_toast_text;
+bool           g_toast_warn = false;
+uint64_t       g_toast_ms   = 0;
+
+// Cached terrain-draped range rings (rebuilt only when selected unit moves > 1.5m)
+bool                   g_rings_cached_valid = false;
+float                  g_rings_cached_pos[3] = {};
+std::vector<RangeRing> g_rings_cached;
+
+// Latest double-buffered snapshot for D3D11 PrePresent
+QolRenderSnapshot g_snap;
+
+// Edge-triggered hotkey previous states
+bool g_prev_c = false;
+bool g_prev_r = false;
+bool g_prev_g = false;
+bool g_prev_q = false;
+bool g_prev_num[4] = {};
+
+void set_toast(const std::string& text, bool warn) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_toast_text = text;
+    g_toast_warn = warn;
+    g_toast_ms   = GetTickCount64();
+}
+
+float read_ini_float(const char* sec, const char* key, float def_val, const char* path) {
+    char buf[64]{};
+    char def_buf[64]{};
+    snprintf(def_buf, sizeof(def_buf), "%.4f", def_val);
+    GetPrivateProfileStringA(sec, key, def_buf, buf, sizeof(buf), path);
+    float v = static_cast<float>(atof(buf));
+    return std::isfinite(v) ? v : def_val;
+}
+
+// =========================================================================
+// SEH-guarded plain-C engine interop helpers (zero C++ unwind objects!)
+// =========================================================================
+
+static bool seh_read_camera_and_map(void* intereff, float out_vp[16], float out_eye[3], bool* out_map_open) {
+    __try {
+        if (!intereff) return false;
+        auto base = reinterpret_cast<uintptr_t>(intereff);
+        void* cam = *reinterpret_cast<void**>(base + INTERF_OFF_CAMERA);
+        if (!cam) return false;
+        auto cam_vt = *reinterpret_cast<void***>(cam);
+        using GetVec_t = const float*(__fastcall*)(void*);
+        auto get_eye = reinterpret_cast<GetVec_t>(cam_vt[0x28 / 8]);
+        auto get_vp  = reinterpret_cast<GetVec_t>(cam_vt[0x90 / 8]);
+        const float* eye = get_eye(cam);
+        const float* vp  = get_vp(cam);
+        if (!eye || !vp) return false;
+        memcpy(out_eye, eye, 3 * sizeof(float));
+        memcpy(out_vp, vp, 16 * sizeof(float));
+
+        *out_map_open = false;
+        void* mapeff = *reinterpret_cast<void**>(base + INTERF_OFF_MAPEFF);
+        if (mapeff) {
+            auto map_vt = *reinterpret_cast<void***>(mapeff);
+            using IsMap_t = uint8_t(__fastcall*)(void*);
+            auto is_map = reinterpret_cast<IsMap_t>(map_vt[0x20 / 8]);
+            *out_map_open = (is_map(mapeff) != 0);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool seh_get_ground_height(void* intereff, float wx, float wz, float* out_y) {
+    __try {
+        if (!intereff || !out_y) return false;
+        void* land = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_LANDBASE);
+        if (!land) return false;
+        auto vt = *reinterpret_cast<void***>(land);
+        using GetH_t = float(__fastcall*)(void*, const float*);
+        auto get_h = reinterpret_cast<GetH_t>(vt[0xB0 / 8]);
+        alignas(16) float pt[4] = {wx, 0.0f, wz, 0.0f};
+        float y = get_h(land, pt);
+        if (!std::isfinite(y)) return false;
+        *out_y = y;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool raycast_ndc_to_terrain(void* intereff, const float vp[16], const float inv_vp[16],
+                                   const float eye[3], float ndc_x, float ndc_y, float out_hit[3]) {
+    auto unproj = [&](float nz, float p[3]) -> bool {
+        float x = ndc_x*inv_vp[0] + ndc_y*inv_vp[4] + nz*inv_vp[8]  + inv_vp[12];
+        float y = ndc_x*inv_vp[1] + ndc_y*inv_vp[5] + nz*inv_vp[9]  + inv_vp[13];
+        float z = ndc_x*inv_vp[2] + ndc_y*inv_vp[6] + nz*inv_vp[10] + inv_vp[14];
+        float w = ndc_x*inv_vp[3] + ndc_y*inv_vp[7] + nz*inv_vp[11] + inv_vp[15];
+        if (fabsf(w) < 1e-8f) return false;
+        p[0] = x / w; p[1] = y / w; p[2] = z / w;
+        return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    };
+    float pa[3], pb[3];
+    if (!unproj(0.05f, pa) || !unproj(0.95f, pb)) return false;
+
+    auto clip_w = [&](const float p[3]) -> float {
+        return p[0]*vp[3] + p[1]*vp[7] + p[2]*vp[11] + vp[15];
+    };
+    float cwa = clip_w(pa), cwb = clip_w(pb);
+    bool swap_ab = false;
+    if (fabsf(cwb - cwa) > 1e-3f) {
+        if (cwb < cwa) swap_ab = true;
+    } else {
+        if (pa[1] < pb[1]) swap_ab = true;
+    }
+    const float* p0 = swap_ab ? pb : pa;
+    const float* p1 = swap_ab ? pa : pb;
+
+    float dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+    float len = sqrtf(dx*dx + dy*dy + dz*dz);
+    if (len < 1e-4f) return false;
+    dx /= len; dy /= len; dz /= len;
+
+    float orig[3] = {p0[0], p0[1], p0[2]};
+    if (fabsf(cwb - cwa) > 1e-3f) {
+        orig[0] = eye[0]; orig[1] = eye[1]; orig[2] = eye[2];
+    }
+
+    float prev_t = 0.0f;
+    float prev_diff = 1.0f;
+    float t = 1.0f;
+    for (int i = 0; i < 96 && t <= 8000.0f; ++i) {
+        float wx = orig[0] + dx * t;
+        float wy = orig[1] + dy * t;
+        float wz = orig[2] + dz * t;
+        float gy = 0.0f;
+        if (!seh_get_ground_height(intereff, wx, wz, &gy)) return false;
+        float diff = wy - gy;
+        if (i > 0 && diff <= 0.0f && prev_diff >= 0.0f) {
+            float lo = prev_t, hi = t;
+            for (int b = 0; b < 12; ++b) {
+                float mid = 0.5f * (lo + hi);
+                float mx = orig[0] + dx * mid;
+                float my = orig[1] + dy * mid;
+                float mz = orig[2] + dz * mid;
+                float mgy = gy;
+                seh_get_ground_height(intereff, mx, mz, &mgy);
+                if (my - mgy > 0.0f) lo = mid; else hi = mid;
+            }
+            float ht = 0.5f * (lo + hi);
+            out_hit[0] = orig[0] + dx * ht;
+            out_hit[2] = orig[2] + dz * ht;
+            float final_gy = orig[1] + dy * ht;
+            seh_get_ground_height(intereff, out_hit[0], out_hit[2], &final_gy);
+            out_hit[1] = final_gy;
+            return true;
+        }
+        prev_t = t;
+        prev_diff = diff;
+        t += (t < 100.0f) ? 8.0f : (t < 600.0f ? 25.0f : 90.0f);
+    }
+    return false;
+}
+
+static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bool* out_is_vehicle) {
+    __try {
+        if (!intereff || !out_pos || !out_is_vehicle) return false;
+        auto base = reinterpret_cast<uintptr_t>(intereff);
+        void* sel  = *reinterpret_cast<void**>(base + INTERF_OFF_SELECT);
+        void* divs = *reinterpret_cast<void**>(base + INTERF_OFF_DIVISIONS);
+        if (!sel || !divs) return false;
+
+        auto svt = *reinterpret_cast<void***>(sel);
+        using GetArr_t = void*(__fastcall*)(void*);
+        using GetDivHandle_t = uint32_t(__fastcall*)(void*);
+
+        uint32_t unit_handle = 0;
+
+        // 1. i_select->vt[0x100]() -> selected i_object* array
+        auto get_objs = reinterpret_cast<GetArr_t>(svt[0x100 / 8]);
+        void* oarr = get_objs(sel);
+        if (oarr) {
+            void* const* ptrs = *reinterpret_cast<void* const* const*>(oarr);
+            uint32_t cnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(oarr) + 0x0C);
+            if (ptrs && cnt > 0 && cnt < 4096 && ptrs[0]) {
+                auto ovt = *reinterpret_cast<void***>(ptrs[0]);
+                unit_handle = reinterpret_cast<GetDivHandle_t>(ovt[0x2A0 / 8])(ptrs[0]) & ~0x1Fu;
+            }
+        }
+        // 2. Fallback: i_select->vt[0xF8]() -> handles array
+        if (!unit_handle) {
+            auto get_handles = reinterpret_cast<GetArr_t>(svt[0xF8 / 8]);
+            void* harr = get_handles(sel);
+            if (harr) {
+                const uint32_t* hptr = *reinterpret_cast<const uint32_t* const*>(harr);
+                uint32_t hcnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(harr) + 0x0C);
+                if (hptr && hcnt > 0 && hcnt < 4096) unit_handle = hptr[0] & ~0x1Fu;
+            }
+        }
+        // 3. Fallback: primary selected object i_select->vt[0x48]()
+        if (!unit_handle) {
+            auto get_one = reinterpret_cast<GetArr_t>(svt[0x48 / 8]);
+            void* obj = get_one(sel);
+            if (obj) {
+                auto ovt = *reinterpret_cast<void***>(obj);
+                unit_handle = reinterpret_cast<GetDivHandle_t>(ovt[0x2A0 / 8])(obj) & ~0x1Fu;
+            }
+        }
+        if (!unit_handle) return false;
+
+        auto dvt = *reinterpret_cast<void***>(divs);
+        using GetDivUnit_t = uint8_t*(__fastcall*)(void*, uint32_t);
+        uint8_t* du = reinterpret_cast<GetDivUnit_t>(dvt[0x58 / 8])(divs, unit_handle);
+        if (!du) return false;
+
+        using GetPos_t  = const float*(__fastcall*)(void*);
+        using IsAlive_t = uint8_t(__fastcall*)(void*);
+
+        void* veh = *reinterpret_cast<void**>(du + 0x40);
+        if (!veh) veh = *reinterpret_cast<void**>(du + 0x3B0);
+        if (veh) {
+            auto vvt = *reinterpret_cast<void***>(veh);
+            if (reinterpret_cast<IsAlive_t>(vvt[0xD0 / 8])(veh)) {
+                const float* p = reinterpret_cast<GetPos_t>(vvt[0x58 / 8])(veh);
+                if (p && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+                    out_pos[0] = p[0];
+                    out_pos[1] = p[1];
+                    out_pos[2] = p[2];
+                    *out_is_vehicle = true;
+                    return true;
+                }
+            }
+        }
+
+        // Infantry squad centroid
+        using GetMembers_t = void*(__fastcall*)(void*, uint32_t, uint32_t, uint32_t);
+        void* marr = reinterpret_cast<GetMembers_t>(dvt[0x60 / 8])(divs, unit_handle, 1, 0);
+        if (!marr) return false;
+        void* const* ptrs = *reinterpret_cast<void* const* const*>(marr);
+        uint32_t cnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(marr) + 0x0C);
+        if (!ptrs || cnt == 0 || cnt > 256) return false;
+
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            void* s = ptrs[i];
+            if (!s) continue;
+            auto svt2 = *reinterpret_cast<void***>(s);
+            if (!reinterpret_cast<IsAlive_t>(svt2[0xD0 / 8])(s)) continue;
+            const float* p = reinterpret_cast<GetPos_t>(svt2[0x58 / 8])(s);
+            if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+            sx += p[0]; sy += p[1]; sz += p[2];
+            live++;
+        }
+        if (live == 0) return false;
+        float inv = 1.0f / static_cast<float>(live);
+        out_pos[0] = sx * inv;
+        out_pos[1] = sy * inv;
+        out_pos[2] = sz * inv;
+        *out_is_vehicle = false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static uint32_t seh_collect_raw_cover_slots(void* intereff, float wx, float wz, float radius_m,
+                                            bool include_natural, CoverSlot* out_buf, uint32_t cap) {
+    __try {
+        if (!intereff || !out_buf || cap == 0) return 0;
+        void* tr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_TRENCHER);
+        if (!tr) return 0;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(tr);
+        if (*reinterpret_cast<const uint8_t*>(base + TRENCHER_OFF_DISABLED)) return 0;
+
+        const float* inv_sz = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_INV);
+        const float* off    = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_OFF);
+        const float* max_c  = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_MAX);
+
+        if (!std::isfinite(inv_sz[0]) || !std::isfinite(inv_sz[2]) || inv_sz[0] <= 0.0f || inv_sz[2] <= 0.0f)
+            return 0;
+
+        float fx0 = (wx - radius_m + off[0]) * inv_sz[0];
+        float fx1 = (wx + radius_m + off[0]) * inv_sz[0];
+        float fz0 = (wz - radius_m + off[2]) * inv_sz[2];
+        float fz1 = (wz + radius_m + off[2]) * inv_sz[2];
+
+        int gx0 = (std::max)(0, (std::min)(47, static_cast<int>(floorf(fx0))));
+        int gx1 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((std::min)(fx1, max_c[0])))));
+        int gz0 = (std::max)(0, (std::min)(47, static_cast<int>(floorf(fz0))));
+        int gz1 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((std::min)(fz1, max_c[2])))));
+
+        uint32_t out_n = 0;
+        for (int gz = gz0; gz <= gz1 && out_n < cap; ++gz) {
+            for (int gx = gx0; gx <= gx1 && out_n < cap; ++gx) {
+                uint32_t bucket = static_cast<uint32_t>(gz * 48 + gx);
+                const uintptr_t baddr = base + TRENCHER_OFF_GRID_BASE + static_cast<size_t>(bucket) * 0x40;
+                const uint8_t* slots = *reinterpret_cast<const uint8_t* const*>(baddr + 0x00);
+                uint32_t count = *reinterpret_cast<const uint32_t*>(baddr + 0x0C);
+                if (!slots || count == 0 || count > 4096) continue;
+
+                for (uint32_t i = 0; i < count && out_n < cap; ++i) {
+                    const uint8_t* s = slots + static_cast<size_t>(i) * 0x70;
+                    uint32_t sflags  = *reinterpret_cast<const uint32_t*>(s + 0x68);
+                    uint32_t obj_id  = *reinterpret_cast<const uint32_t*>(s + 0x54);
+                    float    prio    = *reinterpret_cast<const float*>(s + 0x60);
+                    float    is_omni = *reinterpret_cast<const float*>(s + 0x4C);
+
+                    CoverTier tier = CoverTier::Natural;
+                    if (!classify_cover_slot(sflags, obj_id, prio, is_omni, &tier)) continue;
+                    if (!include_natural && tier == CoverTier::Natural) continue;
+
+                    const float* sp = reinterpret_cast<const float*>(s + 0x00);
+                    if (!std::isfinite(sp[0]) || !std::isfinite(sp[1]) || !std::isfinite(sp[2])) continue;
+
+                    CoverSlot cs{};
+                    cs.x       = sp[0];
+                    cs.y       = sp[1];
+                    cs.z       = sp[2];
+                    cs.prio    = prio;
+                    cs.tier    = tier;
+                    cs.is_omni = (is_omni > 0.5f);
+                    out_buf[out_n++] = cs;
+                }
+            }
+        }
+        return out_n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool seh_save_gamecam_bookmark(void* intereff, CameraBookmark* out_bm) {
+    __try {
+        if (!intereff || !out_bm) return false;
+        void* gc = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_GAMECAM);
+        if (!gc) return false;
+        const auto* base = reinterpret_cast<const uint8_t*>(gc);
+        const float* gp  = reinterpret_cast<const float*>(base + GAMECAM_OFF_GROUND);
+        float h     = *reinterpret_cast<const float*>(base + GAMECAM_OFF_HEIGHT);
+        float yaw   = *reinterpret_cast<const float*>(base + GAMECAM_OFF_YAW);
+        float pitch = *reinterpret_cast<const float*>(base + GAMECAM_OFF_PITCH);
+
+        if (!std::isfinite(gp[0]) || !std::isfinite(gp[1]) || !std::isfinite(gp[2]) ||
+            !std::isfinite(h) || !std::isfinite(yaw) || !std::isfinite(pitch)) {
+            return false;
+        }
+        if (h < 0.5f || h > 5000.0f) return false;
+
+        out_bm->saved  = true;
+        out_bm->x      = gp[0];
+        out_bm->y      = gp[1];
+        out_bm->z      = gp[2];
+        out_bm->height = h;
+        out_bm->yaw    = yaw;
+        out_bm->pitch  = pitch;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool seh_restore_gamecam_bookmark(void* intereff, const CameraBookmark* bm, float ground_y) {
+    __try {
+        if (!intereff || !bm || !bm->saved) return false;
+        void* gc = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_GAMECAM);
+        if (!gc) return false;
+
+        // Cleanly detach any unit-follow target first via i_gamecam->vt[0x58](gc, nullptr)
+        auto vt = *reinterpret_cast<void***>(gc);
+        using SetFollow_t = void(__fastcall*)(void*, void*);
+        reinterpret_cast<SetFollow_t>(vt[0x58 / 8])(gc, nullptr);
+
+        auto* base = reinterpret_cast<uint8_t*>(gc);
+        memset(base + GAMECAM_OFF_VEL1, 0, 48); // zero inertia vec4s
+        memset(base + GAMECAM_OFF_VEL2, 0, 32);
+        *(base + GAMECAM_OFF_MODE433) = 0;
+        *(base + GAMECAM_OFF_FLAG450) = 0;
+        *(base + GAMECAM_OFF_FLAG4A8) = 0;
+
+        float* gp = reinterpret_cast<float*>(base + GAMECAM_OFF_GROUND);
+        gp[0] = bm->x;
+        gp[1] = std::isfinite(ground_y) ? ground_y : bm->y;
+        gp[2] = bm->z;
+        gp[3] = 0.0f;
+        *reinterpret_cast<float*>(base + GAMECAM_OFF_HEIGHT) = bm->height;
+        *reinterpret_cast<float*>(base + GAMECAM_OFF_YAW)    = bm->yaw;
+        *reinterpret_cast<float*>(base + GAMECAM_OFF_PITCH)  = bm->pitch;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool read_cursor_ndc(void* game_hwnd, float* out_ndc_x, float* out_ndc_y) {
+    HWND hwnd = reinterpret_cast<HWND>(game_hwnd);
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return false;
+    if (!ScreenToClient(hwnd, &pt)) return false;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return false;
+    float w = static_cast<float>(rc.right - rc.left);
+    float h = static_cast<float>(rc.bottom - rc.top);
+    if (w < 16.0f || h < 16.0f) return false;
+    if (pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom) return false;
+    *out_ndc_x = (static_cast<float>(pt.x) / w) * 2.0f - 1.0f;
+    *out_ndc_y = 1.0f - (static_cast<float>(pt.y) / h) * 2.0f;
+    return true;
+}
+
+} // namespace
+
+void load_config(const char* ini_path_utf8) {
+    QolConfig cfg;
+    if (ini_path_utf8 && ini_path_utf8[0]) {
+        cfg.master_enabled     = GetPrivateProfileIntA("general", "enabled", 1, ini_path_utf8) != 0;
+        cfg.show_legend        = GetPrivateProfileIntA("general", "show_legend", 1, ini_path_utf8) != 0;
+        cfg.cover_on_start     = GetPrivateProfileIntA("cover", "enabled_on_start", 0, ini_path_utf8) != 0;
+        cfg.show_natural_cover = GetPrivateProfileIntA("cover", "show_natural_cover", 1, ini_path_utf8) != 0;
+        cfg.cover_radius_m     = (std::max)(30.0f, (std::min)(300.0f, read_ini_float("cover", "radius_m", 120.0f, ini_path_utf8)));
+        int max_m              = GetPrivateProfileIntA("cover", "max_markers", 80, ini_path_utf8);
+        cfg.cover_max_markers  = static_cast<uint32_t>((std::max)(16, (std::min)(240, max_m)));
+        cfg.cover_max_cam_h_m  = (std::max)(100.0f, (std::min)(2000.0f, read_ini_float("cover", "max_cam_height_m", 450.0f, ini_path_utf8)));
+
+        cfg.range_on_start     = GetPrivateProfileIntA("rangefinder", "enabled_on_start", 0, ini_path_utf8) != 0;
+        cfg.rings_on_start     = GetPrivateProfileIntA("rangefinder", "show_range_rings", 1, ini_path_utf8) != 0;
+        cfg.vehicle_hull_m     = (std::max)(0.4f, (std::min)(3.5f, read_ini_float("rangefinder", "vehicle_hull_m", 1.2f, ini_path_utf8)));
+        cfg.vehicle_turret_m   = (std::max)(cfg.vehicle_hull_m + 0.2f, (std::min)(5.0f, read_ini_float("rangefinder", "vehicle_turret_m", 2.3f, ini_path_utf8)));
+        cfg.target_height_m    = (std::max)(0.5f, (std::min)(4.0f, read_ini_float("rangefinder", "target_height_m", 1.8f, ini_path_utf8)));
+        cfg.infantry_low_m     = (std::max)(0.3f, (std::min)(2.0f, read_ini_float("rangefinder", "infantry_low_m", 1.0f, ini_path_utf8)));
+        cfg.infantry_eye_m     = (std::max)(cfg.infantry_low_m + 0.1f, (std::min)(2.5f, read_ini_float("rangefinder", "infantry_eye_m", 1.6f, ini_path_utf8)));
+
+        cfg.bookmarks_enabled  = GetPrivateProfileIntA("bookmarks", "enabled", 1, ini_path_utf8) != 0;
+        cfg.show_world_markers = GetPrivateProfileIntA("bookmarks", "show_world_markers", 1, ini_path_utf8) != 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_cfg = cfg;
+    }
+    g_cover_on.store(cfg.cover_on_start);
+    g_natural_on.store(cfg.show_natural_cover);
+    g_range_on.store(cfg.range_on_start);
+    g_rings_on.store(cfg.rings_on_start);
+}
+
+void reset_battle_state() {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    for (auto& b : g_bookmarks) b = CameraBookmark{};
+    g_rings_cached_valid = false;
+    g_rings_cached.clear();
+    g_toast_text.clear();
+    g_toast_ms = 0;
+    g_snap = QolRenderSnapshot{};
+}
+
+void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool window_focused) {
+    QolConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        cfg = g_cfg;
+    }
+    if (!cfg.master_enabled || !intereff) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_snap.master_enabled = false;
+        return;
+    }
+
+    float vp[16] = {}, eye[3] = {};
+    bool map_open = false;
+    bool has_cam = seh_read_camera_and_map(intereff, vp, eye, &map_open);
+
+    // Edge-triggered hotkeys (focus-guarded, never active when menu is open)
+    if (window_focused && !menu_open) {
+        bool alt  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+
+        bool k_c = alt && !ctrl && ((GetAsyncKeyState('C') & 0x8000) != 0);
+        bool k_r = alt && !ctrl && ((GetAsyncKeyState('R') & 0x8000) != 0);
+        bool k_g = alt && !ctrl && ((GetAsyncKeyState('G') & 0x8000) != 0);
+        bool k_q = alt && !ctrl && ((GetAsyncKeyState('Q') & 0x8000) != 0);
+
+        if (k_c && !g_prev_c) toggle_cover();
+        if (k_r && !g_prev_r) toggle_rangefinder();
+        if (k_g && !g_prev_g) toggle_rings();
+        if (k_q && !g_prev_q) toggle_panel();
+
+        g_prev_c = k_c;
+        g_prev_r = k_r;
+        g_prev_g = k_g;
+        g_prev_q = k_q;
+
+        if (cfg.bookmarks_enabled) {
+            for (int i = 0; i < 4; ++i) {
+                bool k_num = alt && ((GetAsyncKeyState('1' + i) & 0x8000) != 0);
+                if (k_num && !g_prev_num[i]) {
+                    if (map_open) {
+                        set_toast("CLOSE 2D MAP FOR CAMERA BOOKMARKS", true);
+                    } else if (ctrl) {
+                        CameraBookmark bm{};
+                        if (seh_save_gamecam_bookmark(intereff, &bm)) {
+                            {
+                                std::lock_guard<std::mutex> lk(g_mtx);
+                                g_bookmarks[i] = bm;
+                            }
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "SAVED CAM BOOKMARK %d", i + 1);
+                            set_toast(msg, false);
+                            LOG_INFO("Saved camera bookmark %d at (%.1f, %.1f, %.1f) h=%.1f",
+                                     i + 1, bm.x, bm.y, bm.z, bm.height);
+                        }
+                    } else {
+                        CameraBookmark bm{};
+                        {
+                            std::lock_guard<std::mutex> lk(g_mtx);
+                            bm = g_bookmarks[i];
+                        }
+                        if (!bm.saved) {
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "BOOKMARK %d NOT SET (CTRL+ALT+%d)", i + 1, i + 1);
+                            set_toast(msg, true);
+                        } else {
+                            float gy = bm.y;
+                            seh_get_ground_height(intereff, bm.x, bm.z, &gy);
+                            if (seh_restore_gamecam_bookmark(intereff, &bm, gy)) {
+                                char msg[64];
+                                snprintf(msg, sizeof(msg), "CAMERA -> BOOKMARK %d", i + 1);
+                                set_toast(msg, false);
+                            }
+                        }
+                    }
+                }
+                g_prev_num[i] = k_num;
+            }
+        }
+    } else {
+        g_prev_c = g_prev_r = g_prev_g = g_prev_q = false;
+        for (bool& b : g_prev_num) b = false;
+    }
+
+    // Build snapshot data
+    QolRenderSnapshot next{};
+    next.master_enabled     = true;
+    next.has_cam            = has_cam;
+    next.map_open           = map_open;
+    next.cover_on           = g_cover_on.load();
+    next.show_natural_cover = g_natural_on.load();
+    next.cover_radius_m     = cfg.cover_radius_m;
+    next.range_on           = g_range_on.load();
+    next.rings_on           = g_rings_on.load();
+    next.bookmarks_enabled  = cfg.bookmarks_enabled;
+    next.show_world_markers = cfg.show_world_markers;
+    next.show_legend        = cfg.show_legend;
+    next.panel_open         = g_panel_open.load();
+
+    float cam_h = 0.0f;
+    if (has_cam) {
+        float gy = eye[1];
+        if (seh_get_ground_height(intereff, eye[0], eye[2], &gy)) {
+            cam_h = (std::max)(0.0f, eye[1] - gy);
+        }
+        next.cam_height_m = cam_h;
+    }
+
+    // Cursor terrain hit (needed if Cover Inspector or Rangefinder is ON)
+    float cursor_hit[3] = {};
+    bool  has_cursor_hit = false;
+    if (has_cam && !map_open && (next.cover_on || next.range_on)) {
+        float inv_vp[16] = {};
+        float ndc_x = 0.0f, ndc_y = 0.0f;
+        if (read_cursor_ndc(game_hwnd, &ndc_x, &ndc_y) && invert_mat4(vp, inv_vp)) {
+            has_cursor_hit = raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, ndc_x, ndc_y, cursor_hit);
+        }
+    }
+
+    // 1. Cover Inspector sampling
+    if (has_cam && !map_open && next.cover_on && cam_h <= cfg.cover_max_cam_h_m) {
+        float ax = 0.0f, ay = 0.0f, az = 0.0f;
+        bool has_anchor = false;
+        if (has_cursor_hit) {
+            ax = cursor_hit[0]; ay = cursor_hit[1]; az = cursor_hit[2];
+            has_anchor = true;
+        } else {
+            float upos[3] = {};
+            bool is_veh = false;
+            if (seh_query_primary_selected_unit(intereff, upos, &is_veh)) {
+                ax = upos[0]; ay = upos[1]; az = upos[2];
+                has_anchor = true;
+            }
+        }
+        if (has_anchor) {
+            next.has_cover_anchor = true;
+            next.cover_anchor[0] = ax; next.cover_anchor[1] = ay; next.cover_anchor[2] = az;
+            std::vector<CoverSlot> raw(512);
+            uint32_t n = seh_collect_raw_cover_slots(intereff, ax, az, cfg.cover_radius_m,
+                                                     next.show_natural_cover, raw.data(), 512);
+            raw.resize(n);
+            dedup_and_sort_cover_slots(raw, ax, az, cfg.cover_radius_m, cfg.cover_max_markers);
+            next.cover_slots = std::move(raw);
+        }
+    }
+
+    // 2. Rangefinder, LOS & Range Rings
+    if (has_cam && !map_open && next.range_on) {
+        float upos[3] = {};
+        bool is_veh = false;
+        if (seh_query_primary_selected_unit(intereff, upos, &is_veh)) {
+            next.has_unit = true;
+            next.is_vehicle = is_veh;
+            memcpy(next.unit_pos, upos, sizeof(upos));
+
+            if (has_cursor_hit) {
+                next.has_los = true;
+                memcpy(next.target_pos, cursor_hit, sizeof(cursor_hit));
+
+                float sample_y[kLosSampleCount] = {};
+                next.los_path.reserve(kLosSampleCount + 2);
+                next.los_path.push_back({upos[0], upos[1] + 0.35f, upos[2]});
+                for (int i = 0; i < kLosSampleCount; ++i) {
+                    float t = static_cast<float>(i + 1) / static_cast<float>(kLosSampleCount + 1);
+                    float sx = upos[0] + (cursor_hit[0] - upos[0]) * t;
+                    float sz = upos[2] + (cursor_hit[2] - upos[2]) * t;
+                    float sy = upos[1] + (cursor_hit[1] - upos[1]) * t;
+                    seh_get_ground_height(intereff, sx, sz, &sy);
+                    sample_y[i] = sy;
+                    next.los_path.push_back({sx, sy + 0.35f, sz});
+                }
+                next.los_path.push_back({cursor_hit[0], cursor_hit[1] + 0.35f, cursor_hit[2]});
+
+                float low_h  = is_veh ? cfg.vehicle_hull_m   : cfg.infantry_low_m;
+                float high_h = is_veh ? cfg.vehicle_turret_m : cfg.infantry_eye_m;
+                next.los = evaluate_terrain_los(upos, cursor_hit, is_veh, low_h, high_h,
+                                                cfg.target_height_m, sample_y, kLosSampleCount);
+            }
+
+            if (next.rings_on) {
+                float dx = upos[0] - g_rings_cached_pos[0];
+                float dz = upos[2] - g_rings_cached_pos[2];
+                if (!g_rings_cached_valid || (dx * dx + dz * dz) > 2.25f) {
+                    g_rings_cached.clear();
+                    g_rings_cached.reserve(4);
+                    constexpr float kTwoPi = 6.283185307f;
+                    for (float r : kRingRadii) {
+                        RangeRing ring;
+                        ring.radius_m = r;
+                        ring.pts.reserve(kRingSegments + 1);
+                        for (int s = 0; s <= kRingSegments; ++s) {
+                            float ang = (static_cast<float>(s % kRingSegments) / static_cast<float>(kRingSegments)) * kTwoPi;
+                            float rx = upos[0] + cosf(ang) * r;
+                            float rz = upos[2] + sinf(ang) * r;
+                            float ry = upos[1];
+                            seh_get_ground_height(intereff, rx, rz, &ry);
+                            ring.pts.push_back({rx, ry + 0.35f, rz});
+                        }
+                        g_rings_cached.push_back(std::move(ring));
+                    }
+                    memcpy(g_rings_cached_pos, upos, sizeof(upos));
+                    g_rings_cached_valid = true;
+                }
+                next.rings = g_rings_cached;
+            }
+        }
+    }
+
+    // 3. Copy bookmarks & toast into snapshot
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (int i = 0; i < 4; ++i) next.bookmarks[i] = g_bookmarks[i];
+        if (!g_toast_text.empty()) {
+            float age = static_cast<float>(GetTickCount64() - g_toast_ms) * 0.001f;
+            if (age < 2.8f) {
+                next.has_toast     = true;
+                next.toast_text    = g_toast_text;
+                next.toast_is_warn = g_toast_warn;
+                next.toast_age_sec = age;
+            } else {
+                g_toast_text.clear();
+            }
+        }
+        g_snap = std::move(next);
+    }
+}
+
+QolRenderSnapshot get_render_snapshot() {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    return g_snap;
+}
+
+bool is_cover_on()         { return g_cover_on.load(); }
+bool is_natural_cover_on() { return g_natural_on.load(); }
+bool is_rangefinder_on()   { return g_range_on.load(); }
+bool is_rings_on()         { return g_rings_on.load(); }
+bool is_panel_open()       { return g_panel_open.load(); }
+
+void toggle_cover() {
+    bool v = !g_cover_on.load();
+    g_cover_on.store(v);
+    set_toast(v ? "COVER INSPECTOR ON" : "COVER INSPECTOR OFF", false);
+}
+
+void toggle_natural_cover() {
+    bool v = !g_natural_on.load();
+    g_natural_on.store(v);
+    set_toast(v ? "NATURAL COVER SHOWN" : "NATURAL COVER HIDDEN", false);
+}
+
+void toggle_rangefinder() {
+    bool v = !g_range_on.load();
+    g_range_on.store(v);
+    set_toast(v ? "RANGEFINDER / LOS ON" : "RANGEFINDER / LOS OFF", false);
+}
+
+void toggle_rings() {
+    bool v = !g_rings_on.load();
+    g_rings_on.store(v);
+    set_toast(v ? "RANGE RINGS ON" : "RANGE RINGS OFF", false);
+}
+
+void toggle_panel() {
+    bool v = !g_panel_open.load();
+    g_panel_open.store(v);
+}
+
+} // namespace gtmf::qol

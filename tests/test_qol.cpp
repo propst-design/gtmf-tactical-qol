@@ -1,0 +1,235 @@
+#include "../src/qol/qol_math.h"
+#include "../src/common/hook.h"
+#include "../src/common/log.h"
+#include "../../gtmf_mod_manager/sdk/gtmf_plugin_api.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace gtmf::qol;
+
+namespace {
+
+int g_tests_run = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s (line %d)\n", #cond, __LINE__); \
+        return 1; \
+    } \
+} while (0)
+
+int test_mat4_and_projection() {
+    ++g_tests_run;
+    // Simple scale/translate matrix
+    float m[16] = {
+        2.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 3.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        4.0f, -6.0f, 2.0f, 1.0f
+    };
+    float inv[16] = {};
+    CHECK(invert_mat4(m, inv));
+
+    // Verify m * inv == I
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; ++k) s += m[r * 4 + k] * inv[k * 4 + c];
+            float exp = (r == c) ? 1.0f : 0.0f;
+            CHECK(fabsf(s - exp) < 1e-4f);
+        }
+    }
+
+    // Identity VP projects (0, 0, 0) to screen center (640, 360)
+    float id[16] = {
+        1,0,0,0,
+        0,1,0,0,
+        0,0,1,0,
+        0,0,0,1
+    };
+    float sx = 0.0f, sy = 0.0f;
+    CHECK(project_world_vp(id, 1280.0f, 720.0f, 0.0f, 0.0f, 0.0f, &sx, &sy));
+    CHECK(fabsf(sx - 640.0f) < 1e-3f);
+    CHECK(fabsf(sy - 360.0f) < 1e-3f);
+
+    // Behind-camera point (cw <= 0.1) returns false
+    float behind[16] = {
+        1,0,0,0,
+        0,1,0,0,
+        0,0,1,1,
+        0,0,0,-5.0f
+    };
+    CHECK(!project_world_vp(behind, 1280.0f, 720.0f, 0.0f, 0.0f, 0.0f, &sx, &sy));
+    printf("  [PASS] test_mat4_and_projection\n");
+    return 0;
+}
+
+int test_terrain_los_and_hulldown() {
+    ++g_tests_run;
+    float unit_pos[3]   = {0.0f, 10.0f, 0.0f};
+    float target_pos[3] = {100.0f, 10.0f, 0.0f};
+    float samples[10]   = {};
+
+    // 1. Flat ground -> TerrainClear
+    for (float& y : samples) y = 10.0f;
+    auto ev_clear = evaluate_terrain_los(unit_pos, target_pos, true, 1.2f, 2.3f, 1.8f, samples, 10);
+    CHECK(ev_clear.status == LosStatus::TerrainClear);
+    CHECK(fabsf(ev_clear.range_m - 100.0f) < 0.1f);
+    CHECK(fabsf(ev_clear.elev_delta_m) < 0.01f);
+    CHECK(!ev_clear.has_crest);
+
+    // 2. Ridge at sample 4 (t = 5/11 = 0.4545) height 11.7m:
+    //    low ray (10+1.2=11.2 -> 11.8, at t=0.4545 -> 11.47) is BLOCKED (11.7 > 11.47 + 0.15),
+    //    high ray (10+2.3=12.3 -> 11.8, at t=0.4545 -> 12.07) CLEARS (11.7 <= 12.07 + 0.15) -> HullDown!
+    samples[4] = 11.75f;
+    auto ev_hd = evaluate_terrain_los(unit_pos, target_pos, true, 1.2f, 2.3f, 1.8f, samples, 10);
+    CHECK(ev_hd.status == LosStatus::HullDown);
+    CHECK(ev_hd.has_crest);
+    CHECK(fabsf(ev_hd.crest_x - 100.0f * (5.0f / 11.0f)) < 0.1f);
+
+    // 3. Tall ridge at sample 4 height 14.0m -> RidgeBlocked
+    samples[4] = 14.0f;
+    auto ev_blk = evaluate_terrain_los(unit_pos, target_pos, true, 1.2f, 2.3f, 1.8f, samples, 10);
+    CHECK(ev_blk.status == LosStatus::RidgeBlocked);
+    CHECK(ev_blk.has_crest);
+    CHECK(ev_blk.block_frac < 0.5f);
+
+    // 4. Uphill slope calculation
+    float high_target[3] = {100.0f, 20.0f, 0.0f};
+    for (float& y : samples) y = 10.0f;
+    auto ev_slope = evaluate_terrain_los(unit_pos, high_target, false, 1.0f, 1.6f, 1.8f, samples, 10);
+    CHECK(fabsf(ev_slope.elev_delta_m - 10.0f) < 0.01f);
+    CHECK(ev_slope.slope_deg > 5.5f && ev_slope.slope_deg < 6.0f);
+
+    printf("  [PASS] test_terrain_los_and_hulldown\n");
+    return 0;
+}
+
+int test_cover_classification_and_dedup() {
+    ++g_tests_run;
+    CoverTier tier = CoverTier::Natural;
+
+    // Inactive / disabled rejected
+    CHECK(!classify_cover_slot(0x00u, 0xFFFFFFFFu, 3.0f, 0.0f, &tier));
+    CHECK(!classify_cover_slot(0x05u, 0xFFFFFFFFu, 3.0f, 0.0f, &tier));
+
+    // All 5 tiers
+    CHECK(classify_cover_slot(0x01u, 0xFFFFFFFFu, 1.1f, 0.0f, &tier) && tier == CoverTier::Natural);
+    CHECK(classify_cover_slot(0x03u, 0xFFFFFFFFu, 1.5f, 1.0f, &tier) && tier == CoverTier::Crater);
+    CHECK(classify_cover_slot(0x03u, 42u,         2.0f, 0.0f, &tier) && tier == CoverTier::Building);
+    CHECK(classify_cover_slot(0x03u, 0xFFFFFFFFu, 3.0f, 0.0f, &tier) && tier == CoverTier::DugTrench);
+    CHECK(classify_cover_slot(0x03u, 0xFFFFFFFFu, 5.0f, 0.0f, &tier) && tier == CoverTier::Fortification);
+
+    // Spatial dedup within 2.5m keeps highest tier
+    std::vector<CoverSlot> slots;
+    slots.push_back({10.0f, 0.0f, 10.0f, 1.1f, 0.0f, 1.0f, CoverTier::Natural, false});
+    slots.push_back({11.0f, 0.0f, 10.5f, 3.0f, 0.0f, 1.0f, CoverTier::DugTrench, false});
+    slots.push_back({50.0f, 0.0f, 50.0f, 5.0f, 0.0f, 1.0f, CoverTier::Fortification, false});
+    slots.push_back({300.0f, 0.0f, 300.0f, 5.0f, 0.0f, 1.0f, CoverTier::Fortification, false}); // out of radius
+
+    dedup_and_sort_cover_slots(slots, 0.0f, 0.0f, 120.0f, 80);
+    CHECK(slots.size() == 2);
+    CHECK(slots[0].tier == CoverTier::DugTrench);
+    CHECK(slots[1].tier == CoverTier::Fortification);
+
+    printf("  [PASS] test_cover_classification_and_dedup\n");
+    return 0;
+}
+
+using TestTargetFn = int(__fastcall*)(int);
+gtmf::hook::InlineHook g_hk_a;
+gtmf::hook::InlineHook g_hk_b;
+std::vector<char> g_call_order;
+
+int __fastcall Detour_A(int v) {
+    g_call_order.push_back('A');
+    auto orig = reinterpret_cast<TestTargetFn>(g_hk_a.trampoline);
+    return orig(v + 1);
+}
+
+int __fastcall Detour_B(int v) {
+    g_call_order.push_back('B');
+    auto orig = reinterpret_cast<TestTargetFn>(g_hk_b.trampoline);
+    return orig(v * 2);
+}
+
+int test_hook_chaining() {
+    ++g_tests_run;
+    // Build a clean 32-byte RWX function:
+    //   mov eax, ecx ; add eax, 10 ; ret ; nop...
+    // Bytes: 89 C8 (2) | 83 C0 0A (3) | C3 (1) | 90 * 26
+    // Wait: stolen_len = 14 must land on instruction boundary, so put 14+ bytes BEFORE ret!
+    //   89 C8       mov eax, ecx
+    //   90 * 12     12 NOPs (14 bytes total!)
+    //   83 C0 0A    add eax, 10
+    //   C3          ret
+    uint8_t* fn_buf = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(fn_buf != nullptr);
+    memset(fn_buf, 0x90, 64);
+    fn_buf[0]  = 0x89; fn_buf[1]  = 0xC8; // mov eax, ecx
+    fn_buf[14] = 0x83; fn_buf[15] = 0xC0; fn_buf[16] = 0x0A; // add eax, 10
+    fn_buf[17] = 0xC3; // ret
+    FlushInstructionCache(GetCurrentProcess(), fn_buf, 64);
+
+    auto target = reinterpret_cast<TestTargetFn>(fn_buf);
+    CHECK(target(5) == 15);
+
+    uint8_t expected[2] = {0x89, 0xC8};
+    CHECK(gtmf::hook::install_inline_or_chain(g_hk_a, fn_buf, reinterpret_cast<void*>(&Detour_A), 14, expected, 2));
+    CHECK(!g_hk_a.chained);
+
+    CHECK(gtmf::hook::install_inline_or_chain(g_hk_b, fn_buf, reinterpret_cast<void*>(&Detour_B), 14, expected, 2));
+    CHECK(g_hk_b.chained);
+
+    g_call_order.clear();
+    // B(5) -> A(10) -> orig(11) -> 21
+    int res = target(5);
+    CHECK(res == 21);
+    CHECK(g_call_order.size() == 2 && g_call_order[0] == 'B' && g_call_order[1] == 'A');
+
+    // Unhook B then A -> back to original
+    gtmf::hook::remove_inline(g_hk_b);
+    g_call_order.clear();
+    CHECK(target(5) == 16);
+    CHECK(g_call_order.size() == 1 && g_call_order[0] == 'A');
+
+    gtmf::hook::remove_inline(g_hk_a);
+    CHECK(target(5) == 15);
+
+    VirtualFree(fn_buf, 0, MEM_RELEASE);
+    printf("  [PASS] test_hook_chaining\n");
+    return 0;
+}
+
+int test_plugin_dll_load() {
+    ++g_tests_run;
+    HMODULE mod = LoadLibraryW(L"build\\gtmf_tactical_qol.dll");
+    CHECK(mod != nullptr);
+    auto init_fn = reinterpret_cast<GtmfPluginInitFn>(GetProcAddress(mod, "gtmf_plugin_init"));
+    CHECK(init_fn != nullptr);
+    FreeLibrary(mod);
+    printf("  [PASS] test_plugin_dll_load\n");
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    printf("Running gtmf-tactical-qol test suites...\n");
+    if (test_mat4_and_projection() != 0) return 1;
+    if (test_terrain_los_and_hulldown() != 0) return 1;
+    if (test_cover_classification_and_dedup() != 0) return 1;
+    if (test_hook_chaining() != 0) return 1;
+    if (test_plugin_dll_load() != 0) return 1;
+    printf("All %d test suites PASSED.\n", g_tests_run);
+    return 0;
+}

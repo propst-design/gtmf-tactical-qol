@@ -1,0 +1,110 @@
+#pragma once
+#include "qol_math.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gtmf::qol {
+
+struct QolConfig {
+    bool     master_enabled      = true;
+    bool     show_legend         = true;
+    bool     cover_on_start      = false;
+    bool     show_natural_cover  = true;
+    float    cover_radius_m      = 120.0f;
+    uint32_t cover_max_markers   = 80;
+    float    cover_max_cam_h_m   = 450.0f;
+
+    bool     range_on_start      = false;
+    bool     rings_on_start      = true;
+    float    vehicle_hull_m      = 1.2f;
+    float    vehicle_turret_m    = 2.3f;
+    float    target_height_m     = 1.8f;
+    float    infantry_low_m      = 1.0f;
+    float    infantry_eye_m      = 1.6f;
+
+    bool     bookmarks_enabled   = true;
+    bool     show_world_markers  = true;
+};
+
+struct WorldPt {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+struct RangeRing {
+    float                radius_m = 0.0f;
+    std::vector<WorldPt> pts; // 49 points (closed loop 0..48)
+};
+
+struct CameraBookmark {
+    bool  saved  = false;
+    float x      = 0.0f;
+    float y      = 0.0f;
+    float z      = 0.0f;
+    float height = 40.0f;
+    float yaw    = 0.0f;
+    float pitch  = 0.6f;
+};
+
+struct QolRenderSnapshot {
+    bool  master_enabled = true;
+    bool  has_cam        = false;
+    bool  map_open       = false;
+    float cam_height_m   = 0.0f;
+
+    // Cover Inspector
+    bool                   cover_on           = false;
+    bool                   show_natural_cover = true;
+    bool                   has_cover_anchor   = false;
+    float                  cover_anchor[3]    = {};
+    float                  cover_radius_m     = 120.0f;
+    std::vector<CoverSlot> cover_slots;
+
+    // Rangefinder & LOS
+    bool                   range_on       = false;
+    bool                   rings_on       = true;
+    bool                   has_unit       = false;
+    bool                   has_los        = false;
+    bool                   is_vehicle     = false;
+    float                  unit_pos[3]    = {};
+    float                  target_pos[3]  = {};
+    LosEvaluation          los;
+    std::vector<WorldPt>   los_path;
+    std::vector<RangeRing> rings;
+
+    // Bookmarks
+    bool           bookmarks_enabled   = true;
+    bool           show_world_markers  = true;
+    CameraBookmark bookmarks[4];
+
+    // UI / Legend / Toast
+    bool        show_legend   = true;
+    bool        panel_open    = false;
+    bool        has_toast     = false;
+    bool        toast_is_warn = false;
+    float       toast_age_sec = 0.0f;
+    std::string toast_text;
+};
+
+void load_config(const char* ini_path_utf8);
+void reset_battle_state();
+
+void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool window_focused);
+QolRenderSnapshot get_render_snapshot();
+
+// Thread-safe runtime toggles (used by hotkeys and F6 -> BATTLE tab UI)
+bool is_cover_on();
+bool is_natural_cover_on();
+bool is_rangefinder_on();
+bool is_rings_on();
+bool is_panel_open();
+
+void toggle_cover();
+void toggle_natural_cover();
+void toggle_rangefinder();
+void toggle_rings();
+void toggle_panel();
+
+} // namespace gtmf::qol
