@@ -412,4 +412,26 @@ inline const char* azimuth_cardinal(float deg) {
     return kCardinals[idx];
 }
 
+// =========================================================================
+// Armor Facing & Aspect Angle (0 deg = dead ahead, 90 = flank, 180 = rear)
+// =========================================================================
+
+inline float compute_aspect_angle_deg(float fwd_x, float fwd_z, float to_target_x, float to_target_z) {
+    float flen = sqrtf(fwd_x * fwd_x + fwd_z * fwd_z);
+    float tlen = sqrtf(to_target_x * to_target_x + to_target_z * to_target_z);
+    if (!std::isfinite(flen) || !std::isfinite(tlen) || flen < 1e-4f || tlen < 1e-4f) {
+        return 0.0f;
+    }
+    float dot = (fwd_x / flen) * (to_target_x / tlen) + (fwd_z / flen) * (to_target_z / tlen);
+    dot = (std::max)(-1.0f, (std::min)(1.0f, dot));
+    return acosf(dot) * (180.0f / kPi);
+}
+
+inline const char* classify_armor_aspect(float deg) {
+    if (deg <= 30.0f)  return "FRONT";
+    if (deg <= 60.0f)  return "OBLIQUE";
+    if (deg <= 120.0f) return "FLANK";
+    return "REAR";
+}
+
 } // namespace gtmf::qol

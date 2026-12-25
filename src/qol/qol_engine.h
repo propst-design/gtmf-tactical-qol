@@ -90,10 +90,13 @@ struct QolRenderSnapshot {
     bool                   has_unit       = false;
     bool                   has_los        = false;
     bool                   is_vehicle     = false;
+    bool                   has_unit_dir   = false;
     float                  unit_pos[3]    = {};
+    float                  unit_dir[3]    = {0.0f, 0.0f, 1.0f};
     float                  target_pos[3]  = {};
     LosEvaluation          los;
     std::vector<WorldPt>   los_path;
+    std::vector<WorldPt>   front_wedge_pts; // terrain-draped +-30 deg frontal-armor arc (12 pts)
     std::vector<RangeRing> rings;
 
     // Bookmarks

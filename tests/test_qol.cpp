@@ -468,6 +468,36 @@ int test_v140_los_optics_roles_and_history() {
     return 0;
 }
 
+int test_armor_aspect_angle() {
+    ++g_tests_run;
+    // Dead ahead (+Z) -> 0 deg FRONT
+    float d0 = compute_aspect_angle_deg(0.0f, 1.0f, 0.0f, 500.0f);
+    CHECK(fabsf(d0 - 0.0f) < 0.01f);
+    CHECK(strcmp(classify_armor_aspect(d0), "FRONT") == 0);
+
+    // 45 deg diagonal -> OBLIQUE
+    float d45 = compute_aspect_angle_deg(0.0f, 1.0f, 100.0f, 100.0f);
+    CHECK(fabsf(d45 - 45.0f) < 0.1f);
+    CHECK(strcmp(classify_armor_aspect(d45), "OBLIQUE") == 0);
+
+    // 90 deg broadside -> FLANK
+    float d90 = compute_aspect_angle_deg(0.0f, 1.0f, 200.0f, 0.0f);
+    CHECK(fabsf(d90 - 90.0f) < 0.1f);
+    CHECK(strcmp(classify_armor_aspect(d90), "FLANK") == 0);
+
+    // 180 deg behind -> REAR
+    float d180 = compute_aspect_angle_deg(0.0f, 1.0f, 0.0f, -200.0f);
+    CHECK(fabsf(d180 - 180.0f) < 0.1f);
+    CHECK(strcmp(classify_armor_aspect(d180), "REAR") == 0);
+
+    // Zero-length safety
+    CHECK(compute_aspect_angle_deg(0.0f, 0.0f, 10.0f, 0.0f) == 0.0f);
+    CHECK(compute_aspect_angle_deg(0.0f, 1.0f, 0.0f, 0.0f) == 0.0f);
+
+    printf("  [PASS] test_armor_aspect_angle\n");
+    return 0;
+}
+
 int test_plugin_dll_load() {
     ++g_tests_run;
     HMODULE mod = LoadLibraryW(L"build\\gtmf_tactical_qol.dll");
@@ -492,6 +522,7 @@ int main() {
     if (test_battle_feed_tracker() != 0) return 1;
     if (test_comm_link_and_azimuth() != 0) return 1;
     if (test_v140_los_optics_roles_and_history() != 0) return 1;
+    if (test_armor_aspect_angle() != 0) return 1;
     if (test_plugin_dll_load() != 0) return 1;
     printf("All %d test suites PASSED.\n", g_tests_run);
     return 0;

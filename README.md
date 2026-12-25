@@ -21,12 +21,12 @@ A lightweight, 100% Co-op lockstep-safe **Universal Plugin** (`gtmf_plugins/gtmf
 - **Battle Event Feed (`Alt+F`, `Alt+J` to cycle recent alerts, `Alt+B` to return)**: Clickable top-left alert ticker with role-specific alerts (Tank, AT Gun, MG/Mortar, HQ, Squad), countdown progress bar, and **fog-of-war-gated** enemy contacts.
 - **Historical WW2 Optical Reticles (`Alt+O`, `Alt+N` night glow, right-click `OPTICS` to cycle)**: Auto-matches your faction by default (`Auto` -> **Dienstglas 6×30** or **Soviet B6×30**) or cycles **German TZF 9b / 12** and **Soviet TMFD-7 / PT-4-7**, with live ViewProj-calibrated milliradians, circular lens vignette, and center rangefinder.
 - **Cover & Entrenchment Inspector (`Alt+C`)**: Highlights real cover slots around your cursor/selected unit with directional firing arcs, hover callouts, and color-coded quality tiers.
-- **Live Rangefinder, Terrain LOS & Hull-Down Helper (`Alt+R`, `Alt+G`)**: Shows exact range, elevation delta, slope angle, and whether terrain gives **Terrain Clear**, **Hull-Down / Partial Mask** (`CREST`), **Building Obstructed** (`BLDG`), or **Ridge Blocked**, plus terrain-draped `250m / 500m / 1.0km / 1.5km` range rings.
+- **Live Rangefinder, Terrain LOS, Hull-Down & Armor Aspect Helper (`Alt+R`, `Alt+G`)**: Shows exact range, elevation delta, slope angle, whether terrain gives **Terrain Clear**, **Hull-Down / Partial Mask** (`CREST`), **Building Obstructed** (`BLDG`), or **Ridge Blocked**, plus a terrain-draped `±30°` frontal-armor wedge & aspect readout (`FRONT` / `OBLIQUE` / `FLANK` / `REAR`) for selected vehicles/AT guns, and terrain-draped `250m / 500m / 1.0km / 1.5km` range rings.
 - **Camera Bookmarks (`Ctrl+Alt+1..4` save, `Alt+1..4` jump, or `SET` / `CAM 1..4` buttons)**: Save up to 4 tactical camera positions per battle and snap between flanks instantly.
 
 ## Installation
 
-Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.4.0.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
+Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.5.0.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
 
 ## Configuration
 

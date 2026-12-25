@@ -314,8 +314,10 @@ static bool raycast_ndc_to_terrain(void* intereff, const float vp[16], const flo
     return false;
 }
 
-static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bool* out_is_vehicle) {
+static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bool* out_is_vehicle,
+                                            float out_dir[3] = nullptr, bool* out_has_dir = nullptr) {
     __try {
+        if (out_has_dir) *out_has_dir = false;
         if (!intereff || !out_pos || !out_is_vehicle) return false;
         auto base = reinterpret_cast<uintptr_t>(intereff);
         void* sel  = *reinterpret_cast<void**>(base + INTERF_OFF_SELECT);
@@ -379,6 +381,18 @@ static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bo
                     out_pos[1] = p[1];
                     out_pos[2] = p[2];
                     *out_is_vehicle = true;
+                    if (out_dir && out_has_dir) {
+                        const float* d = reinterpret_cast<GetPos_t>(vvt[0x48 / 8])(veh);
+                        if (d && std::isfinite(d[0]) && std::isfinite(d[2])) {
+                            float fl = sqrtf(d[0] * d[0] + d[2] * d[2]);
+                            if (fl > 1e-4f) {
+                                out_dir[0] = d[0] / fl;
+                                out_dir[1] = 0.0f;
+                                out_dir[2] = d[2] / fl;
+                                *out_has_dir = true;
+                            }
+                        }
+                    }
                     return true;
                 }
             }
@@ -1517,11 +1531,30 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     // 2. Rangefinder, LOS & Range Rings
     if (has_cam && !map_open && next.range_on) {
         float upos[3] = {};
+        float udir[3] = {0.0f, 0.0f, 1.0f};
         bool is_veh = false;
-        if (seh_query_primary_selected_unit(intereff, upos, &is_veh)) {
+        bool has_dir = false;
+        if (seh_query_primary_selected_unit(intereff, upos, &is_veh, udir, &has_dir)) {
             next.has_unit = true;
             next.is_vehicle = is_veh;
+            next.has_unit_dir = has_dir;
             memcpy(next.unit_pos, upos, sizeof(upos));
+            memcpy(next.unit_dir, udir, sizeof(udir));
+
+            if (is_veh && has_dir) {
+                constexpr float kWedgeRad = 28.0f;
+                constexpr float kHalfCone = 30.0f * (kPi / 180.0f);
+                float base_ang = atan2f(udir[0], udir[2]);
+                next.front_wedge_pts.reserve(10);
+                for (int w = 0; w <= 8; ++w) {
+                    float a = base_ang - kHalfCone + (2.0f * kHalfCone) * (static_cast<float>(w) / 8.0f);
+                    float wx = upos[0] + sinf(a) * kWedgeRad;
+                    float wz = upos[2] + cosf(a) * kWedgeRad;
+                    float wy = upos[1];
+                    seh_get_ground_height(intereff, wx, wz, &wy);
+                    next.front_wedge_pts.push_back({wx, wy + 0.35f, wz});
+                }
+            }
 
             if (has_cursor_hit) {
                 next.has_los = true;

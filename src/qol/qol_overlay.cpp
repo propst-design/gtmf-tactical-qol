@@ -463,6 +463,30 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
             }
         }
 
+        // 3a-bis. Frontal +-30 deg armor / gun-traverse wedge for selected vehicles & AT guns
+        if (snap.is_vehicle && snap.has_unit_dir && snap.front_wedge_pts.size() >= 2) {
+            float ux = 0.0f, uy = 0.0f;
+            bool has_u = d->project_world(snap.unit_pos[0], snap.unit_pos[1] + 0.35f, snap.unit_pos[2], &ux, &uy);
+            const auto& fpts = snap.front_wedge_pts;
+            for (size_t i = 0; i + 1 < fpts.size(); ++i) {
+                float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+                if (d->project_world(fpts[i].x, fpts[i].y, fpts[i].z, &x0, &y0) &&
+                    d->project_world(fpts[i + 1].x, fpts[i + 1].y, fpts[i + 1].z, &x1, &y1)) {
+                    if (in_safe_hud_rect(x0, y0, sw, sh) || in_safe_hud_rect(x1, y1, sw, sh)) {
+                        d->push_line(x0, y0, x1, y1, 1.6f, 0.86f, 0.78f, 0.32f, 0.65f);
+                    }
+                }
+            }
+            if (has_u && in_safe_hud_rect(ux, uy, sw, sh)) {
+                for (size_t end_i : {size_t(0), fpts.size() - 1}) {
+                    float ex = 0.0f, ey = 0.0f;
+                    if (d->project_world(fpts[end_i].x, fpts[end_i].y, fpts[end_i].z, &ex, &ey)) {
+                        d->push_line(ux, uy, ex, ey, 1.4f, 0.86f, 0.78f, 0.32f, 0.55f);
+                    }
+                }
+            }
+        }
+
         // 3b. Sightline & Hull-Down / Crest marker
         if (snap.has_los && snap.los_path.size() >= 2) {
             const float block_f = snap.los.block_frac;
@@ -518,12 +542,27 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                     st_str = "RIDGE BLOCKED";
                     ar = 0.94f; ag = 0.32f; ab = 0.26f;
                 }
-                char readout[96];
-                snprintf(readout, sizeof(readout), "%dM | %+.0fM (%+.1f DEG) | %s",
-                         static_cast<int>(snap.los.range_m + 0.5f),
-                         snap.los.elev_delta_m,
-                         snap.los.slope_deg,
-                         st_str);
+                char readout[128];
+                if (snap.is_vehicle && snap.has_unit_dir) {
+                    float aspect_deg = qol::compute_aspect_angle_deg(
+                        snap.unit_dir[0], snap.unit_dir[2],
+                        snap.target_pos[0] - snap.unit_pos[0],
+                        snap.target_pos[2] - snap.unit_pos[2]);
+                    const char* aspect_lbl = qol::classify_armor_aspect(aspect_deg);
+                    snprintf(readout, sizeof(readout), "%dM | %+.0fM (%+.1f DEG) | %s | %.0f DEG %s",
+                             static_cast<int>(snap.los.range_m + 0.5f),
+                             snap.los.elev_delta_m,
+                             snap.los.slope_deg,
+                             st_str,
+                             aspect_deg,
+                             aspect_lbl);
+                } else {
+                    snprintf(readout, sizeof(readout), "%dM | %+.0fM (%+.1f DEG) | %s",
+                             static_cast<int>(snap.los.range_m + 0.5f),
+                             snap.los.elev_delta_m,
+                             snap.los.slope_deg,
+                             st_str);
+                }
                 float px = (std::max)(260.0f, (std::min)(sw - 200.0f, tx + 20.0f));
                 float py = (std::max)(64.0f,  (std::min)(sh - 150.0f, ty - 26.0f));
                 d->push_pill_tag(px, py, 1.05f, readout, ar, ag, ab, 0.95f);
