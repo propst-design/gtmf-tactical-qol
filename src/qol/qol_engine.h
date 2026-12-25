@@ -11,6 +11,8 @@ struct QolConfig {
     bool     master_enabled      = true;
     bool     show_toolbar        = true;
     bool     toolbar_collapsed   = false;
+    int      toolbar_x_permil    = -1;
+    int      toolbar_y_permil    = -1;
     bool     show_legend         = true;
     bool     cover_on_start      = false;
     bool     show_natural_cover  = true;
@@ -41,7 +43,8 @@ struct QolConfig {
     bool     comms_on_start      = false;
 
     bool     optics_on_start     = true;
-    int      optics_style        = 0;
+    int      optics_style        = -1; // -1 = Auto by player faction
+    bool     optics_night_glow   = false;
 };
 
 struct WorldPt {
@@ -78,6 +81,8 @@ struct QolRenderSnapshot {
     float                  cover_anchor[3]    = {};
     float                  cover_radius_m     = 120.0f;
     std::vector<CoverSlot> cover_slots;
+    bool                   has_hovered_cover  = false;
+    CoverSlot              hovered_cover;
 
     // Rangefinder & LOS
     bool                   range_on       = false;
@@ -97,11 +102,14 @@ struct QolRenderSnapshot {
     CameraBookmark bookmarks[4];
 
     // Diegetic Commander View
-    bool     cmd_view_on         = false;
-    bool     cmd_strict          = false;
-    bool     cmd_tether_active   = false;
-    bool     cmd_tether_clamped  = false;
-    float    cmd_radius_m        = 45.0f;
+    bool                 cmd_view_on         = false;
+    bool                 cmd_strict          = false;
+    bool                 cmd_tether_active   = false;
+    bool                 cmd_tether_clamped  = false;
+    float                cmd_radius_m        = 45.0f;
+    float                cmd_proximity       = 0.0f;
+    float                cmd_anchor[3]       = {};
+    std::vector<WorldPt> cmd_tether_ring;
 
     // Battle Event Feed
     bool                   feed_on       = true;
@@ -114,14 +122,22 @@ struct QolRenderSnapshot {
     std::vector<WorldPt>      hq_positions;
 
     // Historical WW2 Binocular Reticle
-    bool     optics_on      = true;
-    int      optics_style   = 0;
-    uint32_t binoc_mode     = 0;
-    float    cam_azimuth_deg = 0.0f;
+    bool     optics_on              = true;
+    int      optics_style           = -1;
+    int      resolved_optics_style  = 0;
+    bool     optics_night_glow      = false;
+    uint32_t player_side            = 0;
+    uint32_t binoc_mode             = 0;
+    float    cam_azimuth_deg        = 0.0f;
+    float    optics_mil_px          = 4.5f;
+    bool     has_optics_range       = false;
+    float    optics_range_m         = 0.0f;
 
     // UI / Toolbar / Legend / Toast
     bool        show_toolbar      = true;
     bool        toolbar_collapsed = false;
+    int         toolbar_x_permil  = -1;
+    int         toolbar_y_permil  = -1;
     bool        show_legend       = true;
     bool        panel_open        = false;
     bool        menu_open         = false;
@@ -143,6 +159,8 @@ QolRenderSnapshot get_render_snapshot();
 // UI mouse & screen dimension bridge (used by IAT input hooks & D3D11 overlay)
 void set_screen_dims(float sw, float sh);
 bool is_pointer_over_ui();
+void on_ui_mouse_down(float client_x, float client_y, bool is_right_click);
+void on_ui_mouse_up(float client_x, float client_y, bool is_right_click);
 void on_ui_mouse_click(float client_x, float client_y, bool is_right_click);
 void set_ui_mouse_held(bool held);
 bool is_ui_mouse_held();
@@ -158,6 +176,7 @@ bool is_toolbar_collapsed();
 bool is_comms_on();
 bool is_optics_on();
 int  get_optics_style();
+bool is_optics_night_glow();
 bool is_cmd_view_on();
 bool is_cmd_strict();
 bool is_feed_on();
@@ -172,6 +191,7 @@ void toggle_toolbar_collapsed();
 void toggle_comms();
 void toggle_optics();
 void cycle_optics_style();
+void toggle_optics_night_glow();
 void toggle_cmd_view();
 void toggle_cmd_strict();
 void toggle_feed();

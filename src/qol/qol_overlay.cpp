@@ -36,7 +36,7 @@ void draw_cross_x(const GtmfOverlayDrawV1* d, float cx, float cy, float r, float
 
 void draw_ui_btn(const GtmfOverlayDrawV1* d, const qol::UiRect& r, const char* label,
                  bool active, bool hovered, bool pressed, bool disabled,
-                 float ar, float ag, float ab) {
+                 float ar, float ag, float ab, float ui_scale = 1.0f) {
     // Drop shadow
     d->push_rect(r.x + 1.5f, r.y + 1.5f, r.w, r.h, 0.0f, 0.0f, 0.0f, 0.48f);
 
@@ -61,20 +61,47 @@ void draw_ui_btn(const GtmfOverlayDrawV1* d, const qol::UiRect& r, const char* l
     float tr = disabled ? 0.46f : ((active || hovered) ? 0.98f : 0.86f);
     float tg = disabled ? 0.48f : ((active || hovered) ? 0.98f : 0.89f);
     float tb = disabled ? 0.44f : ((active || hovered) ? 0.92f : 0.82f);
-    d->push_text_centered(r.x, r.y, r.w, r.h, 1.02f, label, tr, tg, tb, disabled ? 0.60f : 0.96f);
+    d->push_text_centered(r.x, r.y, r.w, r.h, 1.00f * ui_scale, label, tr, tg, tb, disabled ? 0.60f : 0.96f);
 }
 
-void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, int style, float azimuth_deg) {
+void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, int style,
+                              float azimuth_deg, float mil_px_in, bool night_glow,
+                              bool has_range, float range_m, bool auto_mode) {
     const float cx = sw * 0.5f;
     const float cy = sh * 0.5f;
-    const float mil_px = (std::max)(4.5f, sh * 0.0082f); // ~1 mil visual scale
-    const float col_r = 0.08f, col_g = 0.10f, col_b = 0.08f, col_a = 0.88f;
-    const float hi_r  = 0.88f, hi_g  = 0.92f, hi_b  = 0.78f, hi_a  = 0.30f;
+    const float mil_px = (mil_px_in > 1.0f) ? mil_px_in : (std::max)(4.5f, sh * 0.0082f);
+    const float col_r = night_glow ? 0.98f : 0.08f;
+    const float col_g = night_glow ? 0.56f : 0.10f;
+    const float col_b = night_glow ? 0.16f : 0.08f;
+    const float col_a = night_glow ? 0.90f : 0.88f;
+    const float hi_r  = night_glow ? 0.10f : 0.88f;
+    const float hi_g  = night_glow ? 0.06f : 0.92f;
+    const float hi_b  = night_glow ? 0.02f : 0.78f;
+    const float hi_a  = night_glow ? 0.55f : 0.30f;
+    const float txt_r = night_glow ? 0.98f : 0.10f;
+    const float txt_g = night_glow ? 0.58f : 0.12f;
+    const float txt_b = night_glow ? 0.18f : 0.10f;
 
     auto draw_etched_line = [&](float x0, float y0, float x1, float y1, float t) {
         d->push_line(x0 + 0.8f, y0 + 0.8f, x1 + 0.8f, y1 + 0.8f, t, hi_r, hi_g, hi_b, hi_a);
         d->push_line(x0, y0, x1, y1, t, col_r, col_g, col_b, col_a);
     };
+
+    // Subtle circular optical lens aperture vignette framing the corners
+    const float vig_r     = (std::min)(sw, sh) * 0.46f;
+    const float outer_r   = sqrtf(cx * cx + cy * cy) + 32.0f;
+    const int   vig_segs  = 24;
+    for (int i = 0; i < vig_segs; ++i) {
+        float a0 = (static_cast<float>(i) / vig_segs) * 6.2831853f;
+        float a1 = (static_cast<float>(i + 1) / vig_segs) * 6.2831853f;
+        float ix0 = cx + cosf(a0) * vig_r,   iy0 = cy + sinf(a0) * vig_r;
+        float ix1 = cx + cosf(a1) * vig_r,   iy1 = cy + sinf(a1) * vig_r;
+        float ox0 = cx + cosf(a0) * outer_r, oy0 = cy + sinf(a0) * outer_r;
+        float ox1 = cx + cosf(a1) * outer_r, oy1 = cy + sinf(a1) * outer_r;
+        d->push_tri(ix0, iy0, ox0, oy0, ox1, oy1, 0.02f, 0.03f, 0.02f, 0.58f);
+        d->push_tri(ix0, iy0, ox1, oy1, ix1, iy1, 0.02f, 0.03f, 0.02f, 0.58f);
+    }
+    d->push_ring(cx, cy, vig_r, 2.0f, 48, 0.03f, 0.04f, 0.03f, 0.72f);
 
     const char* style_name = "DIENSTGLAS 6x30";
     if (style == 2) {
@@ -124,7 +151,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
                              cx + cosf(ang) * r1, cy + sinf(ang) * r1, 1.4f);
             d->push_text(cx + cosf(ang) * (r0 - 16.0f) - 6.0f,
                          cy + sinf(ang) * (r0 - 16.0f) - 4.0f,
-                         0.85f, dlbls[i], 0.12f, 0.14f, 0.12f, 0.85f);
+                         0.85f, dlbls[i], txt_r, txt_g, txt_b, 0.85f);
         }
     } else if (style == 3) {
         // Soviet TMFD-7 / PT-4-7 tank gunner sight: sharp cross + AP/HE ballistic ladder + 2.7m stadia
@@ -142,7 +169,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             if (m % 10 == 0) {
                 char num[8];
                 snprintf(num, sizeof(num), "%d", abs(m));
-                d->push_text(px - 6.0f, cy - th - 12.0f, 0.85f, num, 0.10f, 0.12f, 0.10f, 0.82f);
+                d->push_text(px - 6.0f, cy - th - 12.0f, 0.85f, num, txt_r, txt_g, txt_b, 0.82f);
             }
         }
         // Central AP / HE ballistic drop ladder (400 / 800 / 1200 / 1600 / 2000m)
@@ -151,7 +178,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             float dy = cy + (static_cast<float>(i + 1) * 5.2f) * mil_px;
             float tw = (i % 2 == 0) ? 14.0f : 9.0f;
             draw_etched_line(cx - tw, dy, cx + tw, dy, 1.2f);
-            d->push_text(cx + tw + 4.0f, dy - 4.0f, 0.82f, blbls[i], 0.10f, 0.12f, 0.10f, 0.82f);
+            d->push_text(cx + tw + 4.0f, dy - 4.0f, 0.82f, blbls[i], txt_r, txt_g, txt_b, 0.82f);
         }
         // Central aiming point (small hollow chevron)
         draw_etched_line(cx - 4.5f, cy + 5.0f, cx, cy, 1.4f);
@@ -169,7 +196,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             if (m % 10 == 0) {
                 char num[8];
                 snprintf(num, sizeof(num), "%d", abs(m) / 10);
-                d->push_text(px - 3.5f, cy + th + 4.0f, 0.88f, num, 0.10f, 0.12f, 0.10f, 0.84f);
+                d->push_text(px - 3.5f, cy + th + 4.0f, 0.88f, num, txt_r, txt_g, txt_b, 0.84f);
             }
         }
         // Asymmetric Soviet vertical scale (taller downward drop ladder for artillery correction)
@@ -183,7 +210,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             if (m > 0 && m % 10 == 0) {
                 char num[8];
                 snprintf(num, sizeof(num), "%d", m / 10);
-                d->push_text(cx + tw + 4.0f, py - 4.0f, 0.84f, num, 0.10f, 0.12f, 0.10f, 0.84f);
+                d->push_text(cx + tw + 4.0f, py - 4.0f, 0.84f, num, txt_r, txt_g, txt_b, 0.84f);
             }
         }
         // Tiny center dot cross
@@ -200,7 +227,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             if (m % 10 == 0) {
                 char num[8];
                 snprintf(num, sizeof(num), "%d", abs(m));
-                d->push_text(px - 5.0f, cy + th + 4.0f, 0.85f, num, 0.10f, 0.12f, 0.10f, 0.80f);
+                d->push_text(px - 5.0f, cy + th + 4.0f, 0.85f, num, txt_r, txt_g, txt_b, 0.80f);
             }
         }
         draw_etched_line(cx - 42.0f * mil_px, cy, cx - 5.0f * mil_px, cy, 1.3f);
@@ -232,7 +259,7 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
             float h_mils = (2.7f / ranges_m[i]) * 1000.0f;
             float h_px   = h_mils * mil_px;
             draw_etched_line(x, sy0, x, sy0 - h_px, 1.3f);
-            d->push_text(x - 3.0f, sy0 + 4.0f, 0.85f, rlbls[i], 0.10f, 0.12f, 0.10f, 0.82f);
+            d->push_text(x - 3.0f, sy0 + 4.0f, 0.85f, rlbls[i], txt_r, txt_g, txt_b, 0.82f);
             if (i + 1 < 4) {
                 float nx = sx0 + static_cast<float>(i + 1) * step_w;
                 float nh = (2.7f / ranges_m[i + 1]) * 1000.0f * mil_px;
@@ -241,13 +268,21 @@ void render_binocular_reticle(const GtmfOverlayDrawV1* d, float sw, float sh, in
         }
     }
 
-    // Top-center live compass azimuth pill
-    char az_txt[56];
-    snprintf(az_txt, sizeof(az_txt), "%s %03d DEG | %s",
+    // Top-center live compass azimuth + center range pill
+    char range_buf[24] = {};
+    if (has_range) snprintf(range_buf, sizeof(range_buf), " | %dM", static_cast<int>(range_m + 0.5f));
+    char az_txt[88];
+    snprintf(az_txt, sizeof(az_txt), "%s %03d DEG%s | %s%s%s",
              qol::azimuth_cardinal(azimuth_deg),
              static_cast<int>(azimuth_deg + 0.5f) % 360,
-             style_name);
-    d->push_pill_tag(cx, 54.0f, 1.00f, az_txt, 0.94f, 0.76f, 0.28f, 0.92f);
+             range_buf,
+             style_name,
+             auto_mode ? " (AUTO)" : "",
+             night_glow ? " [NIGHT]" : "");
+    d->push_pill_tag(cx, 54.0f, 1.00f, az_txt,
+                     night_glow ? 0.98f : 0.94f,
+                     night_glow ? 0.56f : 0.76f,
+                     night_glow ? 0.16f : 0.28f, 0.92f);
 }
 
 } // namespace
@@ -318,23 +353,66 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
             if (!in_safe_hud_rect(sx, sy, sw, sh)) continue;
 
             float a = c.fade;
+            float cr = 0.72f, cg = 0.76f, cb = 0.52f;
             switch (c.tier) {
                 case qol::CoverTier::Fortification:
-                    draw_diamond(d, sx, sy, 6.0f, 1.6f, 0.22f, 0.90f, 0.48f, 0.92f * a, true);
+                    cr = 0.22f; cg = 0.90f; cb = 0.48f;
+                    draw_diamond(d, sx, sy, 6.0f, 1.6f, cr, cg, cb, 0.92f * a, true);
                     break;
                 case qol::CoverTier::DugTrench:
-                    draw_diamond(d, sx, sy, 5.2f, 1.5f, 0.28f, 0.84f, 0.78f, 0.88f * a, false);
+                    cr = 0.28f; cg = 0.84f; cb = 0.78f;
+                    draw_diamond(d, sx, sy, 5.2f, 1.5f, cr, cg, cb, 0.88f * a, false);
                     break;
                 case qol::CoverTier::Building:
-                    d->push_border(sx - 4.5f, sy - 4.5f, 9.0f, 9.0f, 1.4f, 0.42f, 0.72f, 0.96f, 0.88f * a);
+                    cr = 0.42f; cg = 0.72f; cb = 0.96f;
+                    d->push_border(sx - 4.5f, sy - 4.5f, 9.0f, 9.0f, 1.4f, cr, cg, cb, 0.88f * a);
                     break;
                 case qol::CoverTier::Crater:
-                    d->push_ring(sx, sy, 4.8f, 1.4f, 12, 0.94f, 0.72f, 0.28f, 0.86f * a);
+                    cr = 0.94f; cg = 0.72f; cb = 0.28f;
+                    d->push_ring(sx, sy, 4.8f, 1.4f, 12, cr, cg, cb, 0.86f * a);
                     break;
                 case qol::CoverTier::Natural:
                 default:
-                    d->push_rect(sx - 2.0f, sy - 2.0f, 4.0f, 4.0f, 0.72f, 0.76f, 0.52f, 0.62f * a);
+                    d->push_rect(sx - 2.0f, sy - 2.0f, 4.0f, 4.0f, cr, cg, cb, 0.62f * a);
                     break;
+            }
+
+            // Directional firing arc arrow for directional cover slots
+            if (c.has_dir && !c.is_omni &&
+                (c.tier != qol::CoverTier::Natural || c.dist_m < 55.0f)) {
+                float tx = 0.0f, ty = 0.0f;
+                if (d->project_world(c.x + c.dir_x * 2.2f, c.y + 0.45f, c.z + c.dir_z * 2.2f, &tx, &ty)) {
+                    float dx = tx - sx, dy = ty - sy;
+                    float len = sqrtf(dx * dx + dy * dy);
+                    if (len > 3.0f && len < 80.0f) {
+                        float ux = dx / len, uy = dy / len;
+                        float px = -uy, py = ux;
+                        float tip_x = sx + ux * (std::min)(len, 16.0f);
+                        float tip_y = sy + uy * (std::min)(len, 16.0f);
+                        d->push_line(sx, sy, tip_x, tip_y, 1.4f, cr, cg, cb, 0.82f * a);
+                        d->push_line(tip_x, tip_y, tip_x - ux * 4.5f + px * 3.0f, tip_y - uy * 4.5f + py * 3.0f,
+                                     1.3f, cr, cg, cb, 0.82f * a);
+                        d->push_line(tip_x, tip_y, tip_x - ux * 4.5f - px * 3.0f, tip_y - uy * 4.5f - py * 3.0f,
+                                     1.3f, cr, cg, cb, 0.82f * a);
+                    }
+                }
+            }
+        }
+
+        if (snap.has_hovered_cover) {
+            const auto& hc = snap.hovered_cover;
+            float hx = 0.0f, hy = 0.0f;
+            if (d->project_world(hc.x, hc.y + 0.8f, hc.z, &hx, &hy) && in_safe_hud_rect(hx, hy, sw, sh)) {
+                char cinfo[64];
+                if (!hc.is_omni && hc.has_dir) {
+                    float deg = qol::compute_azimuth_deg(hc.dir_x, hc.dir_z);
+                    snprintf(cinfo, sizeof(cinfo), "%s | FACES %s",
+                             qol::cover_tier_name(hc.tier), qol::azimuth_cardinal(deg));
+                } else {
+                    snprintf(cinfo, sizeof(cinfo), "%s | %s",
+                             qol::cover_tier_name(hc.tier), hc.is_omni ? "360 OMNI" : "COVER");
+                }
+                d->push_pill_tag(hx, (std::max)(74.0f, hy - 18.0f), 0.90f, cinfo, 0.28f, 0.84f, 0.78f, 0.92f);
             }
         }
 
@@ -415,6 +493,9 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                     if (snap.los.status == qol::LosStatus::HullDown) {
                         draw_diamond(d, cx, cy, 6.5f, 1.8f, 0.96f, 0.78f, 0.28f, 0.95f, true);
                         d->push_pill_tag(cx, cy - 16.0f, 0.92f, "CREST", 0.96f, 0.78f, 0.28f, 0.92f);
+                    } else if (snap.los.status == qol::LosStatus::BuildingBlocked) {
+                        draw_cross_x(d, cx, cy, 6.0f, 2.0f, 0.94f, 0.52f, 0.24f, 0.95f);
+                        d->push_pill_tag(cx, cy - 16.0f, 0.92f, "BLDG", 0.94f, 0.52f, 0.24f, 0.92f);
                     } else if (snap.los.status == qol::LosStatus::RidgeBlocked) {
                         draw_cross_x(d, cx, cy, 6.0f, 2.0f, 0.94f, 0.32f, 0.26f, 0.95f);
                         d->push_pill_tag(cx, cy - 16.0f, 0.92f, "BLOCKED", 0.94f, 0.32f, 0.26f, 0.92f);
@@ -430,6 +511,9 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                 if (snap.los.status == qol::LosStatus::HullDown) {
                     st_str = snap.is_vehicle ? "HULL-DOWN" : "PARTIAL MASK";
                     ar = 0.96f; ag = 0.78f; ab = 0.28f;
+                } else if (snap.los.status == qol::LosStatus::BuildingBlocked) {
+                    st_str = "BLDG OBSTRUCTED";
+                    ar = 0.94f; ag = 0.52f; ab = 0.24f;
                 } else if (snap.los.status == qol::LosStatus::RidgeBlocked) {
                     st_str = "RIDGE BLOCKED";
                     ar = 0.94f; ag = 0.32f; ab = 0.26f;
@@ -450,10 +534,14 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
     // 4. Clickable Tactical QoL Toolbar, Bookmark Drawer & Battle Feed (hidden when F6 Co-op menu is open)
     if (snap.show_toolbar && !snap.menu_open) {
         const int feed_n = snap.feed_on ? static_cast<int>(snap.feed_events.size()) : 0;
-        auto lay = qol::compute_toolbar_layout(sw, sh, snap.toolbar_collapsed, snap.panel_open, feed_n);
+        auto lay = qol::compute_toolbar_layout(sw, sh, snap.toolbar_collapsed, snap.panel_open, feed_n,
+                                               snap.toolbar_x_permil, snap.toolbar_y_permil);
+        const float uis = lay.ui_scale;
         qol::UiButtonId hov = qol::hit_test_button(lay, snap.mouse_x, snap.mouse_y);
 
-        // 4a. Clickable Battle Event Feed (top-left safe zone)
+        // 4a. Clickable Battle Event Feed (top-left safe zone, with arrival flash & countdown bar)
+        const uint64_t now_tick = GetTickCount64();
+        const float    dur_ms   = (std::max)(1000.0f, snap.feed_dur_sec * 1000.0f);
         for (int i = 0; i < lay.feed_row_count; ++i) {
             const auto& ev = snap.feed_events[static_cast<size_t>(i)];
             const auto& fr = lay.btn_feed[i];
@@ -462,18 +550,39 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
             else if (ev.sev == qol::FeedSeverity::Warn)    { ar = 0.96f; ag = 0.74f; ab = 0.24f; }
             else if (ev.sev == qol::FeedSeverity::Contact) { ar = 0.94f; ag = 0.48f; ab = 0.24f; }
 
+            float age_ms = (now_tick >= ev.created_ms) ? static_cast<float>(now_tick - ev.created_ms) : 0.0f;
+            float rem_frac = (std::max)(0.0f, (std::min)(1.0f, 1.0f - age_ms / dur_ms));
+            float flash = (age_ms < 900.0f) ? (1.0f - age_ms / 900.0f) : 0.0f;
+
             auto fid = static_cast<qol::UiButtonId>(static_cast<uint8_t>(qol::UiButtonId::FeedRow0) + i);
             bool is_hov = (hov == fid);
             d->push_rect(fr.x + 1.5f, fr.y + 1.5f, fr.w, fr.h, 0.0f, 0.0f, 0.0f, 0.45f);
-            d->push_rect(fr.x, fr.y, fr.w, fr.h, is_hov ? 0.14f : 0.06f, is_hov ? 0.17f : 0.08f, is_hov ? 0.15f : 0.07f, 0.88f);
+            d->push_rect(fr.x, fr.y, fr.w, fr.h,
+                         (is_hov ? 0.14f : 0.06f) + flash * 0.12f * ar,
+                         (is_hov ? 0.17f : 0.08f) + flash * 0.12f * ag,
+                         (is_hov ? 0.15f : 0.07f) + flash * 0.12f * ab, 0.88f);
             d->push_rect(fr.x, fr.y, 3.0f, fr.h, ar, ag, ab, 0.96f);
+            d->push_rect(fr.x, fr.y + fr.h - 2.0f, fr.w * rem_frac, 2.0f, ar, ag, ab, 0.72f);
             d->push_border(fr.x, fr.y, fr.w, fr.h, is_hov ? 1.4f : 1.0f, ar, ag, ab, is_hov ? 0.92f : 0.55f);
-            d->push_text(fr.x + 8.0f, fr.y + 8.0f, 0.95f, ev.text.c_str(), 0.96f, 0.97f, 0.92f, 0.95f);
-            d->push_text(fr.x + fr.w - 34.0f, fr.y + 8.0f, 0.85f, "JUMP", ar, ag, ab, is_hov ? 1.0f : 0.78f);
+            d->push_text(fr.x + 8.0f * uis, fr.y + 7.0f * uis, 0.95f * uis, ev.text.c_str(), 0.96f, 0.97f, 0.92f, 0.95f);
+            d->push_text(fr.x + fr.w - 34.0f * uis, fr.y + 7.0f * uis, 0.85f * uis, "JUMP", ar, ag, ab, is_hov ? 1.0f : 0.78f);
         }
 
-        // 4b. Diegetic Commander View Tether Indicator
+        // 4b. Diegetic Commander View Tether Indicator & Ground Boundary Ring
         if (snap.cmd_view_on && !snap.map_open) {
+            if (snap.cmd_tether_ring.size() >= 2) {
+                float tr = snap.cmd_tether_clamped ? 0.96f : 0.42f;
+                float tg = snap.cmd_tether_clamped ? 0.68f : 0.84f;
+                float tb = snap.cmd_tether_clamped ? 0.24f : 0.52f;
+                float ta = snap.cmd_tether_clamped ? 0.72f : 0.44f;
+                for (size_t s = 0; s + 1 < snap.cmd_tether_ring.size(); s += 2) {
+                    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+                    if (!d->project_world(snap.cmd_tether_ring[s].x, snap.cmd_tether_ring[s].y, snap.cmd_tether_ring[s].z, &x0, &y0)) continue;
+                    if (!d->project_world(snap.cmd_tether_ring[s + 1].x, snap.cmd_tether_ring[s + 1].y, snap.cmd_tether_ring[s + 1].z, &x1, &y1)) continue;
+                    if (!in_safe_hud_rect(x0, y0, sw, sh) && !in_safe_hud_rect(x1, y1, sw, sh)) continue;
+                    d->push_line(x0, y0, x1, y1, 1.5f, tr, tg, tb, ta);
+                }
+            }
             char ctxt[48];
             if (snap.cmd_tether_clamped) {
                 snprintf(ctxt, sizeof(ctxt), "COMMAND TETHER (%dM)", static_cast<int>(snap.cmd_radius_m));
@@ -481,23 +590,23 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                 snprintf(ctxt, sizeof(ctxt), "CMD VIEW%s (%dM)",
                          snap.cmd_strict ? " STRICT" : "", static_cast<int>(snap.cmd_radius_m));
             }
-            d->push_pill_tag(sw * 0.5f, 82.0f, 0.95f, ctxt,
+            d->push_pill_tag(sw * 0.5f, 82.0f, 0.95f * uis, ctxt,
                              snap.cmd_tether_clamped ? 0.96f : 0.42f,
                              snap.cmd_tether_clamped ? 0.68f : 0.84f,
                              snap.cmd_tether_clamped ? 0.24f : 0.52f, 0.92f);
         }
 
-        // 4c. Top-Right Toolbar & Drawer
+        // 4c. Top-Right (or Dragged) Toolbar & Drawer
         if (lay.collapsed) {
             bool any_on = snap.cover_on || snap.range_on || snap.comms_on || snap.cmd_view_on;
             draw_ui_btn(d, lay.btn_collapse, "QOL",
                         any_on, hov == qol::UiButtonId::Collapse,
                         snap.mouse_down && hov == qol::UiButtonId::Collapse, false,
-                        0.94f, 0.76f, 0.28f);
+                        0.94f, 0.76f, 0.28f, uis);
             if (hov == qol::UiButtonId::Collapse) {
-                d->push_pill_tag(lay.btn_collapse.x + lay.btn_collapse.w * 0.5f - 28.0f,
+                d->push_pill_tag((std::min)(sw - 140.0f, lay.btn_collapse.x + lay.btn_collapse.w * 0.5f - 28.0f),
                                  lay.btn_collapse.y + lay.btn_collapse.h + 14.0f,
-                                 0.92f, "EXPAND QOL BAR", 0.94f, 0.76f, 0.28f, 0.92f);
+                                 0.92f * uis, "EXPAND QOL BAR (DRAG TO MOVE)", 0.94f, 0.76f, 0.28f, 0.92f);
             }
         } else {
             int saved_count = 0;
@@ -511,27 +620,27 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
             draw_ui_btn(d, lay.btn_cover, "COVER",
                         snap.cover_on, hov == qol::UiButtonId::Cover,
                         snap.mouse_down && hov == qol::UiButtonId::Cover, false,
-                        0.28f, 0.84f, 0.78f);
+                        0.28f, 0.84f, 0.78f, uis);
             draw_ui_btn(d, lay.btn_los, "LOS",
                         snap.range_on, hov == qol::UiButtonId::Los,
                         snap.mouse_down && hov == qol::UiButtonId::Los, false,
-                        0.30f, 0.92f, 0.50f);
+                        0.30f, 0.92f, 0.50f, uis);
             draw_ui_btn(d, lay.btn_rings, "RINGS",
                         snap.rings_on && snap.range_on, hov == qol::UiButtonId::Rings,
                         snap.mouse_down && hov == qol::UiButtonId::Rings, false,
-                        0.94f, 0.76f, 0.28f);
+                        0.94f, 0.76f, 0.28f, uis);
             draw_ui_btn(d, lay.btn_comms, "COMMS",
                         snap.comms_on, hov == qol::UiButtonId::Comms,
                         snap.mouse_down && hov == qol::UiButtonId::Comms, false,
-                        0.26f, 0.86f, 0.58f);
+                        0.26f, 0.86f, 0.58f, uis);
             draw_ui_btn(d, lay.btn_drawer, cams_lbl,
                         snap.panel_open, hov == qol::UiButtonId::Drawer,
                         snap.mouse_down && hov == qol::UiButtonId::Drawer, false,
-                        0.42f, 0.78f, 0.96f);
+                        0.42f, 0.78f, 0.96f, uis);
             draw_ui_btn(d, lay.btn_collapse, "-",
                         false, hov == qol::UiButtonId::Collapse,
                         snap.mouse_down && hov == qol::UiButtonId::Collapse, false,
-                        0.82f, 0.84f, 0.76f);
+                        0.82f, 0.84f, 0.76f, uis);
 
             // Hover tooltip when drawer is closed
             if (!lay.drawer_open && hov != qol::UiButtonId::None) {
@@ -564,19 +673,19 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                         tr = 0.42f; tg = 0.78f; tb = 0.96f;
                         break;
                     case qol::UiButtonId::Collapse:
-                        tip = "COLLAPSE TOOLBAR";
+                        tip = "COLLAPSE TOOLBAR (DRAG BAR TO MOVE)";
                         tip_cx = lay.btn_collapse.x - 24.0f;
                         break;
                     default: break;
                 }
                 if (tip) {
-                    float clamped_x = (std::min)(sw - 180.0f, tip_cx);
+                    float clamped_x = (std::max)(220.0f, (std::min)(sw - 190.0f, tip_cx));
                     d->push_pill_tag(clamped_x, lay.toolbar_bounds.y + lay.toolbar_bounds.h + 14.0f,
-                                     0.92f, tip, tr, tg, tb, 0.95f);
+                                     0.92f * uis, tip, tr, tg, tb, 0.95f);
                 }
             }
 
-            // Dropdown Drawer: Options + Commander View + Feed + Clickable Camera Bookmarks
+            // Dropdown Drawer: Options + Night Optics + Commander View + Feed + Utility + Bookmarks
             if (lay.drawer_open) {
                 const auto& db = lay.drawer_bounds;
                 d->push_rect(db.x + 2.0f, db.y + 2.0f, db.w, db.h, 0.0f, 0.0f, 0.0f, 0.48f);
@@ -587,27 +696,40 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                 draw_ui_btn(d, lay.btn_nat_cover, "NAT COVER",
                             snap.show_natural_cover, hov == qol::UiButtonId::NatCover,
                             snap.mouse_down && hov == qol::UiButtonId::NatCover, false,
-                            0.72f, 0.76f, 0.52f);
+                            0.72f, 0.76f, 0.52f, uis);
                 draw_ui_btn(d, lay.btn_cam_pins, "CAM PINS",
                             snap.show_world_markers, hov == qol::UiButtonId::CamPins,
                             snap.mouse_down && hov == qol::UiButtonId::CamPins, false,
-                            0.42f, 0.78f, 0.96f);
-                draw_ui_btn(d, lay.btn_optics, "OPTICS",
+                            0.42f, 0.78f, 0.96f, uis);
+                draw_ui_btn(d, lay.btn_optics, snap.optics_style < 0 ? "OPTICS(A)" : "OPTICS",
                             snap.optics_on, hov == qol::UiButtonId::Optics,
                             snap.mouse_down && hov == qol::UiButtonId::Optics, false,
-                            0.94f, 0.76f, 0.28f);
+                            0.94f, 0.76f, 0.28f, uis);
 
-                const char* cmd_lbl = snap.cmd_strict ? "CMD VIEW (STR)" : "CMD VIEW";
+                draw_ui_btn(d, lay.btn_optics_night, "NIGHT RET",
+                            snap.optics_night_glow, hov == qol::UiButtonId::OpticsNight,
+                            snap.mouse_down && hov == qol::UiButtonId::OpticsNight, false,
+                            0.98f, 0.56f, 0.16f, uis);
+                const char* cmd_lbl = snap.cmd_strict ? "CMD(STR)" : "CMD VIEW";
                 draw_ui_btn(d, lay.btn_cmd_view, cmd_lbl,
                             snap.cmd_view_on, hov == qol::UiButtonId::CmdView,
                             snap.mouse_down && hov == qol::UiButtonId::CmdView, false,
-                            0.42f, 0.84f, 0.52f);
-                draw_ui_btn(d, lay.btn_battle_feed, "BATTLE FEED",
+                            0.42f, 0.84f, 0.52f, uis);
+                draw_ui_btn(d, lay.btn_battle_feed, "FEED",
                             snap.feed_on, hov == qol::UiButtonId::BattleFeed,
                             snap.mouse_down && hov == qol::UiButtonId::BattleFeed, false,
-                            0.96f, 0.66f, 0.24f);
+                            0.96f, 0.66f, 0.24f, uis);
 
-                d->push_text(db.x + 10.0f, lay.btn_cmd_view.y + 30.0f, 0.95f,
+                draw_ui_btn(d, lay.btn_prev_cam, "BACK CAM [ALT+B]",
+                            false, hov == qol::UiButtonId::PrevCam,
+                            snap.mouse_down && hov == qol::UiButtonId::PrevCam, snap.map_open,
+                            0.42f, 0.78f, 0.96f, uis);
+                draw_ui_btn(d, lay.btn_cmd_hop, "HOP HQ [ALT+H]",
+                            false, hov == qol::UiButtonId::CmdHop,
+                            snap.mouse_down && hov == qol::UiButtonId::CmdHop, snap.map_open,
+                            0.42f, 0.84f, 0.52f, uis);
+
+                d->push_text(db.x + 10.0f * uis, lay.btn_prev_cam.y + 26.0f * uis, 0.95f * uis,
                              snap.map_open ? "CAMERA BOOKMARKS (CLOSE 2D MAP)" : "CAMERA BOOKMARKS:",
                              0.90f, 0.90f, 0.84f, 0.92f);
 
@@ -622,23 +744,26 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
 
                     draw_ui_btn(d, lay.btn_cam_jump[i], j_lbl,
                                 is_saved, hov == j_id, snap.mouse_down && hov == j_id, snap.map_open,
-                                0.42f, 0.78f, 0.96f);
+                                0.42f, 0.78f, 0.96f, uis);
                     draw_ui_btn(d, lay.btn_cam_set[i], "SET",
                                 false, hov == s_id, snap.mouse_down && hov == s_id, snap.map_open,
-                                0.94f, 0.76f, 0.28f);
+                                0.94f, 0.76f, 0.28f, uis);
                 }
 
-                d->push_text(db.x + 10.0f, db.y + db.h - 32.0f, 0.86f,
-                             "ALT+C/R/G/L/F/M/O | ALT+J JUMP ALERT", 0.68f, 0.74f, 0.68f, 0.86f);
-                d->push_text(db.x + 10.0f, db.y + db.h - 18.0f, 0.86f,
-                             "R-OPTICS: STYLE | R-CMD: STRICT", 0.68f, 0.74f, 0.68f, 0.86f);
+                d->push_text(db.x + 10.0f * uis, db.y + db.h - 32.0f * uis, 0.86f * uis,
+                             "ALT+C/R/G/L/F/M/O/N | ALT+J ALERTS", 0.68f, 0.74f, 0.68f, 0.86f);
+                d->push_text(db.x + 10.0f * uis, db.y + db.h - 18.0f * uis, 0.86f * uis,
+                             "R-OPTICS: STYLE | R-CMD: STRICT | DRAG BAR", 0.68f, 0.74f, 0.68f, 0.86f);
             }
         }
     }
 
     // 4d. Historical WW2 Binocular Reticle (when in-game binoculars active)
     if (!snap.map_open && snap.optics_on && snap.binoc_mode != 0) {
-        render_binocular_reticle(d, sw, sh, snap.optics_style, snap.cam_azimuth_deg);
+        render_binocular_reticle(d, sw, sh, snap.resolved_optics_style, snap.cam_azimuth_deg,
+                                 snap.optics_mil_px, snap.optics_night_glow,
+                                 snap.has_optics_range, snap.optics_range_m,
+                                 snap.optics_style < 0);
     }
 
     // 5. Crisp Toast Banner (offset from Trench Digging's sh-196 to avoid overlap)
@@ -656,7 +781,7 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
 float render_battle_tab(const GtmfOverlayDrawV1* d, float x, float y, float w, float alpha,
                         bool is_tacgame, bool /*battle_started*/) {
     if (!d || !is_tacgame) return 0.0f;
-    d->push_text(x, y + 2.0f, 1.10f, "TACTICAL QOL OVERLAY (ALT+Q FOR LEGEND)", 0.94f, 0.76f, 0.28f, alpha);
+    d->push_text(x, y + 2.0f, 1.10f, "TACTICAL QOL OVERLAY (ALT+Q FOR DRAWER)", 0.94f, 0.76f, 0.28f, alpha);
 
     float bw = (w - 18.0f) * 0.25f;
     float by = y + 20.0f;
@@ -678,7 +803,25 @@ float render_battle_tab(const GtmfOverlayDrawV1* d, float x, float y, float w, f
                      0.94f, 0.76f, 0.28f, qol::is_rings_on(), false, alpha)) {
         qol::toggle_rings();
     }
-    return 58.0f;
+
+    float by2 = by + bh + 6.0f;
+    if (d->ui_button(x, by2, bw, bh, "COMMS [ALT+L]", 1.00f,
+                     0.26f, 0.86f, 0.58f, qol::is_comms_on(), false, alpha)) {
+        qol::toggle_comms();
+    }
+    if (d->ui_button(x + bw + 6.0f, by2, bw, bh, "OPTICS [ALT+O]", 1.00f,
+                     0.94f, 0.76f, 0.28f, qol::is_optics_on(), false, alpha)) {
+        qol::toggle_optics();
+    }
+    if (d->ui_button(x + (bw + 6.0f) * 2.0f, by2, bw, bh, "CMD VIEW [ALT+M]", 1.00f,
+                     0.42f, 0.84f, 0.52f, qol::is_cmd_view_on(), false, alpha)) {
+        qol::toggle_cmd_view();
+    }
+    if (d->ui_button(x + (bw + 6.0f) * 3.0f, by2, bw, bh, "FEED [ALT+F]", 1.00f,
+                     0.96f, 0.66f, 0.24f, qol::is_feed_on(), false, alpha)) {
+        qol::toggle_feed();
+    }
+    return 94.0f;
 }
 
 } // namespace gtmf::qol_overlay

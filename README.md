@@ -9,23 +9,24 @@ A lightweight, 100% Co-op lockstep-safe **Universal Plugin** (`gtmf_plugins/gtmf
 
 ## Features
 
-- **Clickable Tactical Toolbar (Top-Right)**:
-  - **`COVER`** (`Alt+C`): Left-click toggles Cover Inspector; Right-click toggles Natural Cover.
-  - **`LOS`** (`Alt+R`): Toggles Live Rangefinder, Terrain LOS & Hull-Down Helper.
+- **Clickable, Draggable Tactical Toolbar (Top-Right, Auto-Scaled for 1080p/1440p/4K)**:
+  - Drag the toolbar anywhere inside the safe HUD area; your position and toggle preferences auto-save to `gtmf_tactical_qol.ini`.
+  - **`COVER`** (`Alt+C`): Left-click toggles Cover Inspector (with directional firing chevrons & hover callouts); Right-click toggles Natural Cover.
+  - **`LOS`** (`Alt+R`): Toggles Live Rangefinder, Building-Aware Terrain LOS & Hull-Down Helper.
   - **`RINGS`** (`Alt+G`): Toggles terrain-draped `250m / 500m / 1.0km / 1.5km` range rings.
   - **`COMMS`** (`Alt+L`): Toggles the HQ Command-Link Visualizer.
-  - **`MORE` / `CAMS`** (`Alt+Q`): Opens the Drawer with **`NAT COVER`**, **`CAM PINS`**, **`OPTICS`** (`Alt+O`), **`CMD VIEW`** (`Alt+M`, right-click for Strict), **`BATTLE FEED`** (`Alt+F`), and clickable **`CAM 1..4`** + **`SET`** buttons.
+  - **`MORE` / `CAMS`** (`Alt+Q`): Opens the Drawer with **`NAT COVER`**, **`CAM PINS`**, **`OPTICS`** (`Alt+O`), **`NIGHT RET`** (`Alt+N`), **`CMD VIEW`** (`Alt+M`, right-click for Strict), **`FEED`** (`Alt+F`), **`BACK CAM`** (`Alt+B`), **`HOP HQ`** (`Alt+H`), and clickable **`CAM 1..4`** + **`SET`** buttons.
   - **`-` / `QOL`**: Collapses the toolbar down to a single unobtrusive `QOL` button.
-- **Diegetic Commander View (`Alt+M`)**: Opt-in realism mode tethering the 3D camera near living friendly units with realistic cupola altitude limits (Standard `45m / 12m` or Strict `18m / 6m`).
-- **Battle Event Feed (`Alt+F`, `Alt+J`)**: Clickable top-left alert ticker for vehicle KOs, immobilizations, heavy squad losses, and **fog-of-war-gated** enemy armor contacts (only alerts when genuinely spotted).
-- **Historical WW2 Optical Reticles (`Alt+O`, right-click `OPTICS` to cycle)**: Choose between **Dienstglas 6×30**, **Soviet B6×30**, **German TZF 9b / 12** (7-triangle stadiametric sight + range drum arc), and **Soviet TMFD-7 / PT-4-7** (crosshairs + AP/HE ballistic drop ladder).
-- **Cover & Entrenchment Inspector (`Alt+C`)**: Highlights real cover slots around your cursor/selected unit, color-coded by quality (Fortification, Dug Trench, Building, Shell Crater, Natural Cover).
-- **Live Rangefinder, Terrain LOS & Hull-Down Helper (`Alt+R`, `Alt+G`)**: Shows exact range, elevation delta, slope angle, and whether terrain gives **Terrain Clear**, **Hull-Down / Partial Mask** (with a `CREST` marker), or **Ridge Blocked**, plus terrain-draped `250m / 500m / 1.0km / 1.5km` range rings.
+- **Diegetic Commander View (`Alt+M`, `Alt+H` to hop units)**: Opt-in realism mode tethering the 3D camera near living friendly units with realistic cupola altitude limits (Standard `45m / 12m` or Strict `18m / 6m`) and a terrain-draped boundary ring when approaching the tether edge.
+- **Battle Event Feed (`Alt+F`, `Alt+J` to cycle recent alerts, `Alt+B` to return)**: Clickable top-left alert ticker with role-specific alerts (Tank, AT Gun, MG/Mortar, HQ, Squad), countdown progress bar, and **fog-of-war-gated** enemy contacts.
+- **Historical WW2 Optical Reticles (`Alt+O`, `Alt+N` night glow, right-click `OPTICS` to cycle)**: Auto-matches your faction by default (`Auto` -> **Dienstglas 6×30** or **Soviet B6×30**) or cycles **German TZF 9b / 12** and **Soviet TMFD-7 / PT-4-7**, with live ViewProj-calibrated milliradians, circular lens vignette, and center rangefinder.
+- **Cover & Entrenchment Inspector (`Alt+C`)**: Highlights real cover slots around your cursor/selected unit with directional firing arcs, hover callouts, and color-coded quality tiers.
+- **Live Rangefinder, Terrain LOS & Hull-Down Helper (`Alt+R`, `Alt+G`)**: Shows exact range, elevation delta, slope angle, and whether terrain gives **Terrain Clear**, **Hull-Down / Partial Mask** (`CREST`), **Building Obstructed** (`BLDG`), or **Ridge Blocked**, plus terrain-draped `250m / 500m / 1.0km / 1.5km` range rings.
 - **Camera Bookmarks (`Ctrl+Alt+1..4` save, `Alt+1..4` jump, or `SET` / `CAM 1..4` buttons)**: Save up to 4 tactical camera positions per battle and snap between flanks instantly.
 
 ## Installation
 
-Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.3.0.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
+Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.4.0.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
 
 ## Configuration
 

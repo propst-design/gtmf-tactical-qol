@@ -66,12 +66,26 @@ struct CoverSlot {
     float     x = 0.0f;
     float     y = 0.0f;
     float     z = 0.0f;
+    float     dir_x = 0.0f;
+    float     dir_z = 0.0f;
     float     prio = 0.0f;
     float     dist_m = 0.0f;
     float     fade = 1.0f;
     CoverTier tier = CoverTier::Natural;
     bool      is_omni = false;
+    bool      has_dir = false;
 };
+
+inline const char* cover_tier_name(CoverTier tier) {
+    switch (tier) {
+        case CoverTier::Fortification: return "FORTIFICATION";
+        case CoverTier::DugTrench:     return "DUG TRENCH";
+        case CoverTier::Building:      return "BUILDING";
+        case CoverTier::Crater:        return "SHELL CRATER";
+        case CoverTier::Natural:
+        default:                       return "NATURAL COVER";
+    }
+}
 
 inline bool classify_cover_slot(uint32_t sflags, uint32_t obj_id, float prio, float is_omni, CoverTier* out_tier) {
     if (!out_tier) return false;
@@ -163,9 +177,18 @@ inline void dedup_and_sort_cover_slots(std::vector<CoverSlot>& slots,
 // =========================================================================
 
 enum class LosStatus : uint8_t {
-    TerrainClear = 0,
-    HullDown     = 1,
-    RidgeBlocked = 2,
+    TerrainClear    = 0,
+    HullDown        = 1,
+    RidgeBlocked    = 2,
+    BuildingBlocked = 3,
+};
+
+struct LosObstacle {
+    float x        = 0.0f;
+    float y        = 0.0f;
+    float z        = 0.0f;
+    float radius_m = 4.5f;
+    float height_m = 5.5f;
 };
 
 struct LosEvaluation {
@@ -187,7 +210,9 @@ inline LosEvaluation evaluate_terrain_los(const float unit_pos[3],
                                           float high_h,
                                           float target_h,
                                           const float* sample_ground_y,
-                                          int sample_count) {
+                                          int sample_count,
+                                          const LosObstacle* obstacles = nullptr,
+                                          size_t obstacle_count = 0) {
     (void)is_vehicle;
     LosEvaluation ev{};
     float dx = target_pos[0] - unit_pos[0];
@@ -223,8 +248,50 @@ inline LosEvaluation evaluate_terrain_los(const float unit_pos[3],
         }
     }
 
+    float terrain_block_frac = 2.0f;
     if (high_hit_idx >= 0) {
-        float t = static_cast<float>(high_hit_idx + 1) / static_cast<float>(sample_count + 1);
+        terrain_block_frac = static_cast<float>(high_hit_idx + 1) / static_cast<float>(sample_count + 1);
+    }
+
+    // Check building obstacles along XZ segment (skip buildings within 8m of endpoints)
+    float best_obs_t = 2.0f;
+    const LosObstacle* best_obs = nullptr;
+    if (obstacles && obstacle_count > 0 && ev.range_m > 16.0f) {
+        const float seg_len2 = dx * dx + dz * dz;
+        for (size_t i = 0; i < obstacle_count; ++i) {
+            const LosObstacle& obs = obstacles[i];
+            float ox = obs.x - unit_pos[0];
+            float oz = obs.z - unit_pos[2];
+            if ((ox * ox + oz * oz) < 64.0f) continue; // within 8m of shooter
+            float tx = obs.x - target_pos[0];
+            float tz = obs.z - target_pos[2];
+            if ((tx * tx + tz * tz) < 64.0f) continue; // within 8m of target
+
+            float t = (ox * dx + oz * dz) / seg_len2;
+            if (t <= 0.0f || t >= 1.0f) continue;
+            float px = unit_pos[0] + dx * t;
+            float pz = unit_pos[2] + dz * t;
+            float pdx = obs.x - px;
+            float pdz = obs.z - pz;
+            if ((pdx * pdx + pdz * pdz) <= (obs.radius_m * obs.radius_m)) {
+                float ray_hi = high_start + (end_y - high_start) * t;
+                if ((obs.y + obs.height_m) > (ray_hi + kTerrainTol) && t < best_obs_t) {
+                    best_obs_t = t;
+                    best_obs = &obs;
+                }
+            }
+        }
+    }
+
+    if (best_obs != nullptr && best_obs_t < terrain_block_frac) {
+        ev.status     = LosStatus::BuildingBlocked;
+        ev.block_frac = best_obs_t;
+        ev.has_crest  = true;
+        ev.crest_x    = best_obs->x;
+        ev.crest_y    = best_obs->y + best_obs->height_m * 0.5f;
+        ev.crest_z    = best_obs->z;
+    } else if (high_hit_idx >= 0) {
+        float t = terrain_block_frac;
         ev.status     = LosStatus::RidgeBlocked;
         ev.block_frac = t;
         ev.has_crest  = true;
@@ -257,13 +324,16 @@ struct Vec2XZ {
 };
 
 struct CommanderClampResult {
-    bool  active         = false;
-    bool  tether_clamped = false;
-    bool  alt_clamped    = false;
-    float out_x          = 0.0f;
-    float out_z          = 0.0f;
-    float out_h          = 0.0f;
-    float nearest_dist_m = 0.0f;
+    bool  active          = false;
+    bool  tether_clamped  = false;
+    bool  alt_clamped     = false;
+    float out_x           = 0.0f;
+    float out_z           = 0.0f;
+    float out_h           = 0.0f;
+    float nearest_dist_m  = 0.0f;
+    float anchor_x        = 0.0f;
+    float anchor_z        = 0.0f;
+    float proximity_ratio = 0.0f;
 };
 
 inline CommanderClampResult clamp_commander_camera(float cam_x, float cam_z, float cam_h,
@@ -291,11 +361,14 @@ inline CommanderClampResult clamp_commander_camera(float cam_x, float cam_z, flo
     }
 
     float dist = sqrtf(best_d2);
-    res.nearest_dist_m = dist;
+    res.nearest_dist_m  = dist;
+    res.anchor_x        = friendly_pts[best_idx].x;
+    res.anchor_z        = friendly_pts[best_idx].z;
+    res.proximity_ratio = (std::max)(0.0f, dist / max_radius_m);
     if (dist > max_radius_m && dist > 1e-4f) {
         float scale = max_radius_m / dist;
-        res.out_x = friendly_pts[best_idx].x + (cam_x - friendly_pts[best_idx].x) * scale;
-        res.out_z = friendly_pts[best_idx].z + (cam_z - friendly_pts[best_idx].z) * scale;
+        res.out_x = res.anchor_x + (cam_x - res.anchor_x) * scale;
+        res.out_z = res.anchor_z + (cam_z - res.anchor_z) * scale;
         res.tether_clamped = true;
     }
 
@@ -304,6 +377,25 @@ inline CommanderClampResult clamp_commander_camera(float cam_x, float cam_z, flo
         res.alt_clamped = true;
     }
     return res;
+}
+
+inline float compute_mil_px_from_vp(const float vp[16], float sh) {
+    if (!vp || sh <= 0.0f) return 4.5f;
+    float f_y = sqrtf(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
+    if (!std::isfinite(f_y) || f_y < 0.2f) {
+        return (std::max)(4.5f, sh * 0.0082f);
+    }
+    float px = 0.001f * f_y * (sh * 0.5f);
+    return (std::max)(2.5f, (std::min)(sh * 0.032f, px));
+}
+
+constexpr uint32_t kSideUssr = 0x52535355u; // 'USSR'
+constexpr uint32_t kSideGer  = 0x00524547u; // 'GER\0'
+
+inline int resolve_optics_style(int configured_style, uint32_t player_side) {
+    if (configured_style >= 0 && configured_style <= 3) return configured_style;
+    if (player_side == kSideUssr) return 1; // Soviet B6x30
+    return 0; // German Dienstglas 6x30 default
 }
 
 inline float compute_azimuth_deg(float fx, float fz) {

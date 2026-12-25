@@ -132,10 +132,15 @@ int test_cover_classification_and_dedup() {
 
     // Spatial dedup within 2.5m keeps highest tier
     std::vector<CoverSlot> slots;
-    slots.push_back({10.0f, 0.0f, 10.0f, 1.1f, 0.0f, 1.0f, CoverTier::Natural, false});
-    slots.push_back({11.0f, 0.0f, 10.5f, 3.0f, 0.0f, 1.0f, CoverTier::DugTrench, false});
-    slots.push_back({50.0f, 0.0f, 50.0f, 5.0f, 0.0f, 1.0f, CoverTier::Fortification, false});
-    slots.push_back({300.0f, 0.0f, 300.0f, 5.0f, 0.0f, 1.0f, CoverTier::Fortification, false}); // out of radius
+    auto mk_slot = [](float x, float y, float z, float prio, CoverTier t) {
+        CoverSlot s{};
+        s.x = x; s.y = y; s.z = z; s.prio = prio; s.fade = 1.0f; s.tier = t;
+        return s;
+    };
+    slots.push_back(mk_slot(10.0f, 0.0f, 10.0f, 1.1f, CoverTier::Natural));
+    slots.push_back(mk_slot(11.0f, 0.0f, 10.5f, 3.0f, CoverTier::DugTrench));
+    slots.push_back(mk_slot(50.0f, 0.0f, 50.0f, 5.0f, CoverTier::Fortification));
+    slots.push_back(mk_slot(300.0f, 0.0f, 300.0f, 5.0f, CoverTier::Fortification)); // out of radius
 
     dedup_and_sort_cover_slots(slots, 0.0f, 0.0f, 120.0f, 80);
     CHECK(slots.size() == 2);
@@ -214,7 +219,7 @@ int test_hook_chaining() {
 
 int test_ui_layout_and_hit_testing() {
     ++g_tests_run;
-    const float resolutions[3][2] = {{1280.0f, 720.0f}, {1920.0f, 1080.0f}, {2560.0f, 1440.0f}};
+    const float resolutions[4][2] = {{1280.0f, 720.0f}, {1920.0f, 1080.0f}, {2560.0f, 1440.0f}, {3840.0f, 2160.0f}};
     for (const auto& res : resolutions) {
         float sw = res[0], sh = res[1];
 
@@ -250,35 +255,43 @@ int test_ui_layout_and_hit_testing() {
             *oy = r.y + r.h * 0.5f;
         };
         struct { UiRect r; UiButtonId id; } cases[] = {
-            {exp.btn_collapse,    UiButtonId::Collapse},
-            {exp.btn_cover,       UiButtonId::Cover},
-            {exp.btn_los,         UiButtonId::Los},
-            {exp.btn_rings,       UiButtonId::Rings},
-            {exp.btn_comms,       UiButtonId::Comms},
-            {exp.btn_drawer,      UiButtonId::Drawer},
-            {exp.btn_nat_cover,   UiButtonId::NatCover},
-            {exp.btn_cam_pins,    UiButtonId::CamPins},
-            {exp.btn_optics,      UiButtonId::Optics},
-            {exp.btn_cmd_view,    UiButtonId::CmdView},
-            {exp.btn_battle_feed, UiButtonId::BattleFeed},
-            {exp.btn_cam_jump[0], UiButtonId::CamJump1},
-            {exp.btn_cam_jump[1], UiButtonId::CamJump2},
-            {exp.btn_cam_jump[2], UiButtonId::CamJump3},
-            {exp.btn_cam_jump[3], UiButtonId::CamJump4},
-            {exp.btn_cam_set[0],  UiButtonId::CamSet1},
-            {exp.btn_cam_set[1],  UiButtonId::CamSet2},
-            {exp.btn_cam_set[2],  UiButtonId::CamSet3},
-            {exp.btn_cam_set[3],  UiButtonId::CamSet4},
-            {exp.btn_feed[0],     UiButtonId::FeedRow0},
-            {exp.btn_feed[1],     UiButtonId::FeedRow1},
-            {exp.btn_feed[2],     UiButtonId::FeedRow2},
-            {exp.btn_feed[3],     UiButtonId::FeedRow3},
+            {exp.btn_collapse,     UiButtonId::Collapse},
+            {exp.btn_cover,        UiButtonId::Cover},
+            {exp.btn_los,          UiButtonId::Los},
+            {exp.btn_rings,        UiButtonId::Rings},
+            {exp.btn_comms,        UiButtonId::Comms},
+            {exp.btn_drawer,       UiButtonId::Drawer},
+            {exp.btn_nat_cover,    UiButtonId::NatCover},
+            {exp.btn_cam_pins,     UiButtonId::CamPins},
+            {exp.btn_optics,       UiButtonId::Optics},
+            {exp.btn_optics_night, UiButtonId::OpticsNight},
+            {exp.btn_cmd_view,     UiButtonId::CmdView},
+            {exp.btn_battle_feed,  UiButtonId::BattleFeed},
+            {exp.btn_prev_cam,     UiButtonId::PrevCam},
+            {exp.btn_cmd_hop,      UiButtonId::CmdHop},
+            {exp.btn_cam_jump[0],  UiButtonId::CamJump1},
+            {exp.btn_cam_jump[1],  UiButtonId::CamJump2},
+            {exp.btn_cam_jump[2],  UiButtonId::CamJump3},
+            {exp.btn_cam_jump[3],  UiButtonId::CamJump4},
+            {exp.btn_cam_set[0],   UiButtonId::CamSet1},
+            {exp.btn_cam_set[1],   UiButtonId::CamSet2},
+            {exp.btn_cam_set[2],   UiButtonId::CamSet3},
+            {exp.btn_cam_set[3],   UiButtonId::CamSet4},
+            {exp.btn_feed[0],      UiButtonId::FeedRow0},
+            {exp.btn_feed[1],      UiButtonId::FeedRow1},
+            {exp.btn_feed[2],      UiButtonId::FeedRow2},
+            {exp.btn_feed[3],      UiButtonId::FeedRow3},
         };
         for (const auto& c : cases) {
             float cx = 0.0f, cy = 0.0f;
             center_of(c.r, &cx, &cy);
             CHECK(hit_test_button(exp, cx, cy) == c.id);
         }
+
+        // Dragged near bottom-right: drawer must flip cleanly ABOVE the toolbar inside safe bounds
+        auto bot = compute_toolbar_layout(sw, sh, false, true, 0, 1000, 1000);
+        CHECK(bot.drawer_bounds.y + bot.drawer_bounds.h <= bot.toolbar_bounds.y);
+        CHECK(bot.drawer_bounds.y >= 54.0f);
     }
     printf("  [PASS] test_ui_layout_and_hit_testing\n");
     return 0;
@@ -378,6 +391,83 @@ int test_comm_link_and_azimuth() {
     return 0;
 }
 
+int test_v140_los_optics_roles_and_history() {
+    ++g_tests_run;
+    // 1. Cover tier names
+    CHECK(strcmp(cover_tier_name(CoverTier::Fortification), "FORTIFICATION") == 0);
+    CHECK(strcmp(cover_tier_name(CoverTier::DugTrench), "DUG TRENCH") == 0);
+
+    // 2. Building-blocked LOS (mid-path building blocks; endpoint building within 8m does NOT)
+    float u[3] = {0.0f, 10.0f, 0.0f};
+    float t[3] = {100.0f, 10.0f, 0.0f};
+    float flat[10];
+    for (float& y : flat) y = 10.0f;
+
+    LosObstacle near_shooter{3.0f, 10.0f, 0.0f, 4.5f, 5.5f};
+    auto ev_near = evaluate_terrain_los(u, t, true, 1.2f, 2.3f, 1.8f, flat, 10, &near_shooter, 1);
+    CHECK(ev_near.status == LosStatus::TerrainClear);
+
+    LosObstacle mid_bldg{50.0f, 10.0f, 1.0f, 4.5f, 5.5f};
+    auto ev_bldg = evaluate_terrain_los(u, t, true, 1.2f, 2.3f, 1.8f, flat, 10, &mid_bldg, 1);
+    CHECK(ev_bldg.status == LosStatus::BuildingBlocked);
+    CHECK(ev_bldg.has_crest);
+    CHECK(fabsf(ev_bldg.block_frac - 0.5f) < 0.05f);
+
+    // 3. Exact milliradian calibration from ViewProj matrix (2x zoom doubles mil_px)
+    float vp1x[16] = {
+        4.5f, 0, 0, 0,
+        0, 6.0f, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+    float vp2x[16] = {
+        9.0f, 0, 0, 0,
+        0, 12.0f, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+    float m1 = compute_mil_px_from_vp(vp1x, 1080.0f);
+    float m2 = compute_mil_px_from_vp(vp2x, 1080.0f);
+    CHECK(fabsf(m2 - 2.0f * m1) < 0.05f);
+
+    // 4. Auto-faction optics resolution
+    CHECK(resolve_optics_style(-1, kSideUssr) == 1);
+    CHECK(resolve_optics_style(-1, kSideGer) == 0);
+    CHECK(resolve_optics_style(2, kSideUssr) == 2);
+
+    // 5. Commander View proximity ratio & anchor
+    std::vector<Vec2XZ> pts = {{10.0f, 20.0f}};
+    auto cres = clamp_commander_camera(55.0f, 20.0f, 10.0f, pts, 45.0f, 12.0f);
+    CHECK(fabsf(cres.anchor_x - 10.0f) < 0.01f);
+    CHECK(fabsf(cres.anchor_z - 20.0f) < 0.01f);
+    CHECK(fabsf(cres.proximity_ratio - 1.0f) < 0.01f);
+
+    // 6. Unit role labels & BattleFeedTracker history recall
+    CHECK(strcmp(unit_role_label(true, 3, false), "AT GUN") == 0);
+    CHECK(strcmp(unit_role_label(true, 1, false), "MG/MORTAR") == 0);
+    CHECK(strcmp(unit_role_label(true, 4, false), "ARMOR") == 0);
+    CHECK(strcmp(unit_role_label(false, 0, true), "HQ") == 0);
+
+    BattleFeedTracker tr;
+    std::vector<UnitTrackSnapshot> units;
+    units.push_back({0x100, true, true, true, 0, true, false, false, 10, 0, 10, 0, 0, true, 3, false}); // friendly AT gun
+    units.push_back({0x200, false, true, true, 0, true, false, false, 90, 0, 90, 0, -1, false, 4, false}); // unspotted enemy tank
+    tr.update(units, 1000);
+    tr.update(units, 2000);
+    units[0].veh_alive = false;
+    units[1].is_spotted = true;
+    tr.update(units, 3500);
+    CHECK(tr.event_history_count() == 2);
+    FeedEvent h0{}, h1{};
+    CHECK(tr.get_history_event(0, &h0));
+    CHECK(tr.get_history_event(1, &h1));
+    CHECK(h0.text.find("ENEMY ARMOR") != std::string::npos);
+    CHECK(h1.text.find("AT GUN") != std::string::npos);
+
+    printf("  [PASS] test_v140_los_optics_roles_and_history\n");
+    return 0;
+}
+
 int test_plugin_dll_load() {
     ++g_tests_run;
     HMODULE mod = LoadLibraryW(L"build\\gtmf_tactical_qol.dll");
@@ -401,6 +491,7 @@ int main() {
     if (test_commander_view_clamping() != 0) return 1;
     if (test_battle_feed_tracker() != 0) return 1;
     if (test_comm_link_and_azimuth() != 0) return 1;
+    if (test_v140_los_optics_roles_and_history() != 0) return 1;
     if (test_plugin_dll_load() != 0) return 1;
     printf("All %d test suites PASSED.\n", g_tests_run);
     return 0;

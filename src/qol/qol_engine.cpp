@@ -38,6 +38,7 @@ constexpr size_t TRENCHER_OFF_DISABLED  = 0x25428;
 
 constexpr size_t DIVUNIT_OFF_VEH        = 0x40;
 constexpr size_t DIVUNIT_OFF_SIDE       = 0x60;
+constexpr size_t DIVUNIT_OFF_TR_TYPE    = 0x390;
 constexpr size_t DIVUNIT_OFF_FLAGS      = 0x3A8;
 constexpr size_t DIVUNIT_OFF_VEH_ALT    = 0x3B0;
 constexpr size_t DIVUNIT_OFF_PARENT_H   = 0x2A80;
@@ -59,6 +60,7 @@ constexpr float kRingRadii[4]     = {250.0f, 500.0f, 1000.0f, 1500.0f};
 
 std::mutex g_mtx;
 QolConfig  g_cfg;
+std::string g_ini_path;
 
 std::atomic<bool> g_cover_on{false};
 std::atomic<bool> g_natural_on{true};
@@ -67,11 +69,14 @@ std::atomic<bool> g_rings_on{true};
 std::atomic<bool> g_panel_open{false};
 std::atomic<bool> g_cam_pins_on{true};
 std::atomic<bool> g_toolbar_collapsed{false};
+std::atomic<int>  g_toolbar_x_permil{-1};
+std::atomic<int>  g_toolbar_y_permil{-1};
 std::atomic<bool> g_show_toolbar{true};
 std::atomic<bool> g_master_enabled{true};
 std::atomic<bool> g_comms_on{false};
 std::atomic<bool> g_optics_on{true};
-std::atomic<int>  g_optics_style{0};
+std::atomic<int>  g_optics_style{-1};
+std::atomic<bool> g_optics_night_glow{false};
 std::atomic<bool> g_cmd_view_on{false};
 std::atomic<bool> g_cmd_strict{false};
 std::atomic<bool> g_feed_on{true};
@@ -83,18 +88,34 @@ std::atomic<bool>  g_last_menu_open{false};
 std::atomic<bool>  g_last_focused{false};
 std::atomic<bool>  g_ui_mouse_held{false};
 
-struct UiClickEvent {
+struct UiMouseEvent {
     float x = 0.0f;
     float y = 0.0f;
     bool  right_click = false;
+    bool  is_down     = true;
 };
-std::deque<UiClickEvent> g_click_queue;
+std::deque<UiMouseEvent> g_mouse_queue;
+
+bool  g_drag_pending = false;
+bool  g_drag_active  = false;
+float g_drag_start_x = 0.0f;
+float g_drag_start_y = 0.0f;
+float g_drag_grab_x  = 0.0f;
+float g_drag_grab_y  = 0.0f;
 
 BattleFeedTracker         g_feed_tracker;
 std::vector<CommLinkEdge> g_cached_comm_links;
 std::vector<WorldPt>      g_cached_hq_pos;
 std::vector<Vec2XZ>       g_cached_friendly_xz;
 uint64_t                  g_last_unit_poll_ms = 0;
+uint32_t                  g_player_side = 0;
+bool                      g_logged_player_side = false;
+
+CameraBookmark g_prev_jump_cam;
+bool           g_has_prev_jump_cam = false;
+uint64_t       g_last_alert_jump_ms = 0;
+size_t         g_alert_cycle_idx = 0;
+size_t         g_hq_hop_idx = 0;
 
 // Edge-triggered hotkey previous states
 bool g_prev_c = false;
@@ -106,6 +127,9 @@ bool g_prev_f = false;
 bool g_prev_m = false;
 bool g_prev_o = false;
 bool g_prev_j = false;
+bool g_prev_n = false;
+bool g_prev_b = false;
+bool g_prev_h = false;
 bool g_prev_num[4] = {};
 
 CameraBookmark g_bookmarks[4];
@@ -137,6 +161,32 @@ float read_ini_float(const char* sec, const char* key, float def_val, const char
     GetPrivateProfileStringA(sec, key, def_buf, buf, sizeof(buf), path);
     float v = static_cast<float>(atof(buf));
     return std::isfinite(v) ? v : def_val;
+}
+
+void save_preferences() {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        path = g_ini_path;
+    }
+    if (path.empty()) return;
+
+    auto write_int = [&](const char* sec, const char* key, int val) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", val);
+        WritePrivateProfileStringA(sec, key, buf, path.c_str());
+    };
+    write_int("general", "toolbar_collapsed", g_toolbar_collapsed.load() ? 1 : 0);
+    write_int("general", "toolbar_x", g_toolbar_x_permil.load());
+    write_int("general", "toolbar_y", g_toolbar_y_permil.load());
+    write_int("cover", "show_natural_cover", g_natural_on.load() ? 1 : 0);
+    write_int("rangefinder", "show_range_rings", g_rings_on.load() ? 1 : 0);
+    write_int("bookmarks", "show_world_markers", g_cam_pins_on.load() ? 1 : 0);
+    write_int("optics", "enabled_on_start", g_optics_on.load() ? 1 : 0);
+    write_int("optics", "style", g_optics_style.load());
+    write_int("optics", "night_glow", g_optics_night_glow.load() ? 1 : 0);
+    write_int("commander_view", "strict_on_start", g_cmd_strict.load() ? 1 : 0);
+    write_int("feed", "enabled_on_start", g_feed_on.load() ? 1 : 0);
 }
 
 // =========================================================================
@@ -422,7 +472,86 @@ static uint32_t seh_collect_raw_cover_slots(void* intereff, float wx, float wz, 
                     cs.prio    = prio;
                     cs.tier    = tier;
                     cs.is_omni = (is_omni > 0.5f);
+                    if (!cs.is_omni) {
+                        const float* sdir = reinterpret_cast<const float*>(s + 0x40);
+                        if (std::isfinite(sdir[0]) && std::isfinite(sdir[2])) {
+                            float len = sqrtf(sdir[0] * sdir[0] + sdir[2] * sdir[2]);
+                            if (len > 0.1f) {
+                                cs.dir_x   = sdir[0] / len;
+                                cs.dir_z   = sdir[2] / len;
+                                cs.has_dir = true;
+                            }
+                        }
+                    }
                     out_buf[out_n++] = cs;
+                }
+            }
+        }
+        return out_n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static uint32_t seh_collect_building_obstacles(void* intereff, float x0, float z0, float x1, float z1,
+                                               LosObstacle* out_buf, uint32_t cap) {
+    __try {
+        if (!intereff || !out_buf || cap == 0) return 0;
+        void* tr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + INTERF_OFF_TRENCHER);
+        if (!tr) return 0;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(tr);
+        if (*reinterpret_cast<const uint8_t*>(base + TRENCHER_OFF_DISABLED)) return 0;
+
+        const float* inv_sz = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_INV);
+        const float* off    = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_OFF);
+        const float* max_c  = reinterpret_cast<const float*>(base + TRENCHER_OFF_GRID_MAX);
+
+        if (!std::isfinite(inv_sz[0]) || !std::isfinite(inv_sz[2]) || inv_sz[0] <= 0.0f || inv_sz[2] <= 0.0f)
+            return 0;
+
+        float min_x = (std::min)(x0, x1) - 12.0f;
+        float max_x = (std::max)(x0, x1) + 12.0f;
+        float min_z = (std::min)(z0, z1) - 12.0f;
+        float max_z = (std::max)(z0, z1) + 12.0f;
+
+        int gx0 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((min_x + off[0]) * inv_sz[0]))));
+        int gx1 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((std::min)((max_x + off[0]) * inv_sz[0], max_c[0])))));
+        int gz0 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((min_z + off[2]) * inv_sz[2]))));
+        int gz1 = (std::max)(0, (std::min)(47, static_cast<int>(floorf((std::min)((max_z + off[2]) * inv_sz[2], max_c[2])))));
+
+        uint32_t seen_ids[128] = {};
+        uint32_t out_n = 0;
+        for (int gz = gz0; gz <= gz1 && out_n < cap; ++gz) {
+            for (int gx = gx0; gx <= gx1 && out_n < cap; ++gx) {
+                uint32_t bucket = static_cast<uint32_t>(gz * 48 + gx);
+                const uintptr_t baddr = base + TRENCHER_OFF_GRID_BASE + static_cast<size_t>(bucket) * 0x40;
+                const uint8_t* slots = *reinterpret_cast<const uint8_t* const*>(baddr + 0x00);
+                uint32_t count = *reinterpret_cast<const uint32_t*>(baddr + 0x0C);
+                if (!slots || count == 0 || count > 4096) continue;
+
+                for (uint32_t i = 0; i < count && out_n < cap; ++i) {
+                    const uint8_t* s = slots + static_cast<size_t>(i) * 0x70;
+                    uint32_t sflags = *reinterpret_cast<const uint32_t*>(s + 0x68);
+                    uint32_t obj_id = *reinterpret_cast<const uint32_t*>(s + 0x54);
+                    if (obj_id == 0xFFFFFFFFu || (sflags & 5u) != 1u) continue;
+
+                    const float* sp = reinterpret_cast<const float*>(s + 0x00);
+                    if (!std::isfinite(sp[0]) || !std::isfinite(sp[1]) || !std::isfinite(sp[2])) continue;
+
+                    bool dup = false;
+                    for (uint32_t k = 0; k < out_n; ++k) {
+                        if (seen_ids[k] == obj_id) { dup = true; break; }
+                    }
+                    if (dup) continue;
+
+                    if (out_n < 128) seen_ids[out_n] = obj_id;
+                    LosObstacle obs{};
+                    obs.x        = sp[0];
+                    obs.y        = sp[1];
+                    obs.z        = sp[2];
+                    obs.radius_m = 4.5f;
+                    obs.height_m = 5.5f;
+                    out_buf[out_n++] = obs;
                 }
             }
         }
@@ -556,6 +685,7 @@ static uint32_t seh_collect_unit_snapshots(void* intereff, uint32_t player_side,
             snap.is_friendly = (side == player_side);
             snap.active      = (flags3a8 & 1u) != 0;
             snap.parent_h    = parent_h;
+            snap.cfg_tr_type = *reinterpret_cast<const uint32_t*>(du + DIVUNIT_OFF_TR_TYPE);
             snap.link_state  = snap.is_friendly ? get_link(divs, h) : -1;
 
             void* veh = *reinterpret_cast<void**>(du + DIVUNIT_OFF_VEH);
@@ -742,9 +872,17 @@ void jump_to_world_pos(void* intereff, float wx, float wy, float wz, bool map_op
 void load_config(const char* ini_path_utf8) {
     QolConfig cfg;
     if (ini_path_utf8 && ini_path_utf8[0]) {
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_ini_path = ini_path_utf8;
+        }
         cfg.master_enabled     = GetPrivateProfileIntA("general", "enabled", 1, ini_path_utf8) != 0;
         cfg.show_toolbar       = GetPrivateProfileIntA("general", "show_toolbar", 1, ini_path_utf8) != 0;
         cfg.toolbar_collapsed  = GetPrivateProfileIntA("general", "toolbar_collapsed", 0, ini_path_utf8) != 0;
+        int tx                 = static_cast<int>(GetPrivateProfileIntA("general", "toolbar_x", -1, ini_path_utf8));
+        int ty                 = static_cast<int>(GetPrivateProfileIntA("general", "toolbar_y", -1, ini_path_utf8));
+        cfg.toolbar_x_permil   = (tx >= 0 && tx <= 1000) ? tx : -1;
+        cfg.toolbar_y_permil   = (ty >= 0 && ty <= 1000) ? ty : -1;
         cfg.show_legend        = GetPrivateProfileIntA("general", "show_legend", 1, ini_path_utf8) != 0;
         cfg.cover_on_start     = GetPrivateProfileIntA("cover", "enabled_on_start", 0, ini_path_utf8) != 0;
         cfg.show_natural_cover = GetPrivateProfileIntA("cover", "show_natural_cover", 1, ini_path_utf8) != 0;
@@ -776,8 +914,14 @@ void load_config(const char* ini_path_utf8) {
         cfg.comms_on_start      = GetPrivateProfileIntA("comms", "enabled_on_start", 0, ini_path_utf8) != 0;
 
         cfg.optics_on_start     = GetPrivateProfileIntA("optics", "enabled_on_start", 1, ini_path_utf8) != 0;
-        int ost                 = GetPrivateProfileIntA("optics", "style", 0, ini_path_utf8);
-        cfg.optics_style        = (ost >= 0 && ost <= 3) ? ost : 0;
+        int ost                 = static_cast<int>(GetPrivateProfileIntA("optics", "style", -1, ini_path_utf8));
+        cfg.optics_style        = (ost >= -1 && ost <= 3) ? ost : -1;
+        cfg.optics_night_glow   = GetPrivateProfileIntA("optics", "night_glow", 0, ini_path_utf8) != 0;
+    }
+
+    bool cmd_strict_init = false;
+    if (ini_path_utf8 && ini_path_utf8[0]) {
+        cmd_strict_init = GetPrivateProfileIntA("commander_view", "strict_on_start", 0, ini_path_utf8) != 0;
     }
 
     {
@@ -787,16 +931,20 @@ void load_config(const char* ini_path_utf8) {
     g_master_enabled.store(cfg.master_enabled);
     g_show_toolbar.store(cfg.show_toolbar);
     g_toolbar_collapsed.store(cfg.toolbar_collapsed);
+    g_toolbar_x_permil.store(cfg.toolbar_x_permil);
+    g_toolbar_y_permil.store(cfg.toolbar_y_permil);
     g_cover_on.store(cfg.cover_on_start);
     g_natural_on.store(cfg.show_natural_cover);
     g_range_on.store(cfg.range_on_start);
     g_rings_on.store(cfg.rings_on_start);
     g_cam_pins_on.store(cfg.show_world_markers);
     g_cmd_view_on.store(cfg.cmd_view_on_start);
+    g_cmd_strict.store(cmd_strict_init);
     g_feed_on.store(cfg.feed_on_start);
     g_comms_on.store(cfg.comms_on_start);
     g_optics_on.store(cfg.optics_on_start);
     g_optics_style.store(cfg.optics_style);
+    g_optics_night_glow.store(cfg.optics_night_glow);
 }
 
 void reset_battle_state() {
@@ -804,12 +952,20 @@ void reset_battle_state() {
     for (auto& b : g_bookmarks) b = CameraBookmark{};
     g_rings_cached_valid = false;
     g_rings_cached.clear();
-    g_click_queue.clear();
+    g_mouse_queue.clear();
+    g_drag_pending = false;
+    g_drag_active  = false;
     g_feed_tracker.reset();
     g_cached_comm_links.clear();
     g_cached_hq_pos.clear();
     g_cached_friendly_xz.clear();
     g_last_unit_poll_ms = 0;
+    g_player_side = 0;
+    g_logged_player_side = false;
+    g_has_prev_jump_cam = false;
+    g_last_alert_jump_ms = 0;
+    g_alert_cycle_idx = 0;
+    g_hq_hop_idx = 0;
     g_toast_text.clear();
     g_toast_ms = 0;
     g_snap = QolRenderSnapshot{};
@@ -859,6 +1015,11 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
             g_last_unit_poll_ms = now_ms;
             uint32_t player_side = 0;
             if (seh_get_player_side(intereff, &player_side)) {
+                g_player_side = player_side;
+                if (!g_logged_player_side) {
+                    g_logged_player_side = true;
+                    LOG_INFO("Player side FourCC: 0x%08X", player_side);
+                }
                 std::vector<UnitTrackSnapshot> units(512);
                 uint32_t un = seh_collect_unit_snapshots(intereff, player_side, units.data(), 512);
                 units.resize(un);
@@ -890,63 +1051,201 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         }
     }
 
-    // Drain queued UI button clicks on the main engine thread
-    if (cfg.show_toolbar && !menu_open) {
-        std::deque<UiClickEvent> clicks;
+    // Helper lambdas for Alert jump / Back Cam / HQ Hop
+    auto save_prev_cam_if_needed = [&]() {
+        CameraBookmark cur{};
+        if (seh_save_gamecam_bookmark(intereff, &cur)) {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_prev_jump_cam = cur;
+            g_has_prev_jump_cam = true;
+        }
+    };
+
+    auto jump_to_prev_cam = [&]() {
+        if (map_open) {
+            set_toast("CLOSE 2D MAP FOR CAMERA RETURN", true);
+            return;
+        }
+        CameraBookmark prev_bm{};
+        bool has_prev = false;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
-            clicks.swap(g_click_queue);
+            has_prev = g_has_prev_jump_cam;
+            prev_bm  = g_prev_jump_cam;
         }
-        for (const auto& ev : clicks) {
-            auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(),
-                                              static_cast<int>(active_feed.size()));
-            UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
-            switch (btn) {
-                case UiButtonId::Collapse: toggle_toolbar_collapsed(); break;
-                case UiButtonId::Cover:
-                    if (ev.right_click) toggle_natural_cover();
-                    else                toggle_cover();
-                    break;
-                case UiButtonId::Los:        toggle_rangefinder(); break;
-                case UiButtonId::Rings:      toggle_rings(); break;
-                case UiButtonId::Comms:      toggle_comms(); break;
-                case UiButtonId::Drawer:     toggle_panel(); break;
-                case UiButtonId::NatCover:   toggle_natural_cover(); break;
-                case UiButtonId::CamPins:    toggle_cam_pins(); break;
-                case UiButtonId::Optics:
-                    if (ev.right_click) cycle_optics_style();
-                    else                toggle_optics();
-                    break;
-                case UiButtonId::CmdView:
-                    if (ev.right_click) toggle_cmd_strict();
-                    else                toggle_cmd_view();
-                    break;
-                case UiButtonId::BattleFeed: toggle_feed(); break;
-                case UiButtonId::CamJump1: case UiButtonId::CamJump2:
-                case UiButtonId::CamJump3: case UiButtonId::CamJump4: {
-                    int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamJump1);
-                    if (ev.right_click) save_bookmark_slot(intereff, idx, map_open);
-                    else                jump_bookmark_slot(intereff, idx, map_open);
-                    break;
+        if (!has_prev || !prev_bm.saved) {
+            set_toast("NO PREVIOUS CAMERA POSITION", true);
+            return;
+        }
+        float gy = prev_bm.y;
+        seh_get_ground_height(intereff, prev_bm.x, prev_bm.z, &gy);
+        if (seh_restore_gamecam_bookmark(intereff, &prev_bm, gy)) {
+            set_toast("CAMERA -> PREVIOUS VIEW", false);
+        }
+    };
+
+    auto hop_to_next_hq = [&]() {
+        if (map_open) {
+            set_toast("CLOSE 2D MAP FOR HQ HOP", true);
+            return;
+        }
+        std::vector<WorldPt> targets;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (!g_cached_hq_pos.empty()) {
+                targets = g_cached_hq_pos;
+            } else {
+                for (const auto& p : g_cached_friendly_xz) {
+                    targets.push_back({p.x, 0.0f, p.z});
                 }
-                case UiButtonId::CamSet1: case UiButtonId::CamSet2:
-                case UiButtonId::CamSet3: case UiButtonId::CamSet4: {
-                    int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamSet1);
-                    save_bookmark_slot(intereff, idx, map_open);
-                    break;
-                }
-                case UiButtonId::FeedRow0: case UiButtonId::FeedRow1:
-                case UiButtonId::FeedRow2: case UiButtonId::FeedRow3: {
-                    size_t fidx = static_cast<size_t>(static_cast<int>(btn) - static_cast<int>(UiButtonId::FeedRow0));
-                    if (fidx < active_feed.size()) {
-                        jump_to_world_pos(intereff, active_feed[fidx].x, active_feed[fidx].y,
-                                          active_feed[fidx].z, map_open, "CAMERA -> ALERT");
-                    }
-                    break;
-                }
-                case UiButtonId::None:
-                default: break;
             }
+        }
+        if (targets.empty()) {
+            set_toast("NO FRIENDLY UNITS AVAILABLE", true);
+            return;
+        }
+        size_t idx = g_hq_hop_idx % targets.size();
+        g_hq_hop_idx = (idx + 1) % targets.size();
+        const auto& pt = targets[idx];
+        float gy = pt.y;
+        seh_get_ground_height(intereff, pt.x, pt.z, &gy);
+
+        CameraBookmark cur{};
+        if (!seh_save_gamecam_bookmark(intereff, &cur)) {
+            cur.yaw = 0.0f; cur.pitch = 0.65f; cur.height = 32.0f;
+        }
+        cur.saved = true;
+        cur.x = pt.x; cur.y = gy; cur.z = pt.z;
+        float cmd_alt_lim = g_cmd_strict.load() ? cfg.cmd_strict_alt_m : cfg.cmd_max_altitude_m;
+        cur.height = g_cmd_view_on.load() ? (std::min)(cmd_alt_lim * 0.75f, 10.0f) : 32.0f;
+        if (seh_restore_gamecam_bookmark(intereff, &cur, gy)) {
+            char msg[48];
+            snprintf(msg, sizeof(msg), "CUPOLA -> UNIT %zu/%zu", idx + 1, targets.size());
+            set_toast(msg, false);
+        }
+    };
+
+    auto dispatch_ui_button = [&](UiButtonId btn, bool right_click) {
+        switch (btn) {
+            case UiButtonId::Collapse: toggle_toolbar_collapsed(); break;
+            case UiButtonId::Cover:
+                if (right_click) toggle_natural_cover();
+                else             toggle_cover();
+                break;
+            case UiButtonId::Los:        toggle_rangefinder(); break;
+            case UiButtonId::Rings:      toggle_rings(); break;
+            case UiButtonId::Comms:      toggle_comms(); break;
+            case UiButtonId::Drawer:     toggle_panel(); break;
+            case UiButtonId::NatCover:   toggle_natural_cover(); break;
+            case UiButtonId::CamPins:    toggle_cam_pins(); break;
+            case UiButtonId::Optics:
+                if (right_click) cycle_optics_style();
+                else             toggle_optics();
+                break;
+            case UiButtonId::OpticsNight: toggle_optics_night_glow(); break;
+            case UiButtonId::CmdView:
+                if (right_click) toggle_cmd_strict();
+                else             toggle_cmd_view();
+                break;
+            case UiButtonId::BattleFeed: toggle_feed(); break;
+            case UiButtonId::PrevCam:    jump_to_prev_cam(); break;
+            case UiButtonId::CmdHop:     hop_to_next_hq(); break;
+            case UiButtonId::CamJump1: case UiButtonId::CamJump2:
+            case UiButtonId::CamJump3: case UiButtonId::CamJump4: {
+                int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamJump1);
+                if (right_click) save_bookmark_slot(intereff, idx, map_open);
+                else                jump_bookmark_slot(intereff, idx, map_open);
+                break;
+            }
+            case UiButtonId::CamSet1: case UiButtonId::CamSet2:
+            case UiButtonId::CamSet3: case UiButtonId::CamSet4: {
+                int idx = static_cast<int>(btn) - static_cast<int>(UiButtonId::CamSet1);
+                save_bookmark_slot(intereff, idx, map_open);
+                break;
+            }
+            case UiButtonId::FeedRow0: case UiButtonId::FeedRow1:
+            case UiButtonId::FeedRow2: case UiButtonId::FeedRow3: {
+                size_t fidx = static_cast<size_t>(static_cast<int>(btn) - static_cast<int>(UiButtonId::FeedRow0));
+                if (fidx < active_feed.size()) {
+                    save_prev_cam_if_needed();
+                    jump_to_world_pos(intereff, active_feed[fidx].x, active_feed[fidx].y,
+                                      active_feed[fidx].z, map_open, "CAMERA -> ALERT");
+                }
+                break;
+            }
+            case UiButtonId::None:
+            default: break;
+        }
+    };
+
+    // Process queued UI mouse events & toolbar dragging on the main engine thread
+    if (cfg.show_toolbar && !menu_open) {
+        std::deque<UiMouseEvent> events;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            events.swap(g_mouse_queue);
+        }
+        auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(),
+                                          static_cast<int>(active_feed.size()),
+                                          g_toolbar_x_permil.load(), g_toolbar_y_permil.load());
+
+        for (const auto& ev : events) {
+            if (ev.is_down) {
+                if (ev.right_click) {
+                    UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
+                    dispatch_ui_button(btn, true);
+                } else if (lay.toolbar_bounds.contains(ev.x, ev.y)) {
+                    g_drag_pending = true;
+                    g_drag_active  = false;
+                    g_drag_start_x = ev.x;
+                    g_drag_start_y = ev.y;
+                    g_drag_grab_x  = ev.x - lay.toolbar_bounds.x;
+                    g_drag_grab_y  = ev.y - lay.toolbar_bounds.y;
+                } else {
+                    UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
+                    dispatch_ui_button(btn, false);
+                }
+            } else {
+                if (!ev.right_click && g_drag_pending) {
+                    bool was_dragging = g_drag_active;
+                    g_drag_pending = false;
+                    g_drag_active  = false;
+                    if (was_dragging) {
+                        save_preferences();
+                        set_toast("TOOLBAR POSITION SAVED", false);
+                    } else {
+                        UiButtonId btn = hit_test_button(lay, ev.x, ev.y);
+                        dispatch_ui_button(btn, false);
+                    }
+                }
+            }
+        }
+
+        if (g_drag_pending && has_cursor && g_ui_mouse_held.load()) {
+            float dx = mouse_x - g_drag_start_x;
+            float dy = mouse_y - g_drag_start_y;
+            float thresh = 5.0f * lay.ui_scale;
+            if (!g_drag_active && (dx * dx + dy * dy) > (thresh * thresh)) {
+                g_drag_active = true;
+            }
+            if (g_drag_active) {
+                constexpr float kSafeMinX = 184.0f;
+                const float     kSafeMaxX = sw - 60.0f;
+                constexpr float kSafeMinY = 54.0f;
+                const float     kSafeMaxY = sh - 130.0f;
+                float span_x = (std::max)(1.0f, (kSafeMaxX - lay.toolbar_bounds.w) - kSafeMinX);
+                float span_y = (std::max)(1.0f, (kSafeMaxY - lay.toolbar_bounds.h) - kSafeMinY);
+                float nx = (mouse_x - g_drag_grab_x - kSafeMinX) / span_x;
+                float ny = (mouse_y - g_drag_grab_y - kSafeMinY) / span_y;
+                int px = static_cast<int>((std::max)(0.0f, (std::min)(1.0f, nx)) * 1000.0f + 0.5f);
+                int py = static_cast<int>((std::max)(0.0f, (std::min)(1.0f, ny)) * 1000.0f + 0.5f);
+                g_toolbar_x_permil.store(px);
+                g_toolbar_y_permil.store(py);
+            }
+        } else if (!g_ui_mouse_held.load() && g_drag_pending) {
+            if (g_drag_active) save_preferences();
+            g_drag_pending = false;
+            g_drag_active  = false;
         }
     }
 
@@ -964,6 +1263,9 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         bool k_m = alt && !ctrl && ((GetAsyncKeyState('M') & 0x8000) != 0);
         bool k_o = alt && !ctrl && ((GetAsyncKeyState('O') & 0x8000) != 0);
         bool k_j = alt && !ctrl && ((GetAsyncKeyState('J') & 0x8000) != 0);
+        bool k_n = alt && !ctrl && ((GetAsyncKeyState('N') & 0x8000) != 0);
+        bool k_b = alt && !ctrl && ((GetAsyncKeyState('B') & 0x8000) != 0);
+        bool k_h = alt && !ctrl && ((GetAsyncKeyState('H') & 0x8000) != 0);
 
         if (k_c && !g_prev_c) toggle_cover();
         if (k_r && !g_prev_r) toggle_rangefinder();
@@ -972,6 +1274,9 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         if (k_f && !g_prev_f) toggle_feed();
         if (k_m && !g_prev_m) toggle_cmd_view();
         if (k_o && !g_prev_o) toggle_optics();
+        if (k_n && !g_prev_n) toggle_optics_night_glow();
+        if (k_b && !g_prev_b) jump_to_prev_cam();
+        if (k_h && !g_prev_h) hop_to_next_hq();
         if (k_q && !g_prev_q) {
             if (g_toolbar_collapsed.load()) g_toolbar_collapsed.store(false);
             toggle_panel();
@@ -979,17 +1284,35 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
         if (k_j && !g_prev_j) {
             FeedEvent lat{};
             bool has_lat = false;
+            size_t total_hist = 0;
+            size_t chosen_idx = 0;
+            bool is_cycling = (now_ms - g_last_alert_jump_ms) <= 2500;
+            if (!is_cycling) {
+                save_prev_cam_if_needed();
+                g_alert_cycle_idx = 0;
+            }
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
-                has_lat = g_feed_tracker.has_latest();
-                if (has_lat) lat = g_feed_tracker.latest_event();
+                total_hist = g_feed_tracker.event_history_count();
+                if (total_hist > 0) {
+                    chosen_idx = g_alert_cycle_idx % total_hist;
+                    has_lat = g_feed_tracker.get_history_event(chosen_idx, &lat);
+                    g_alert_cycle_idx = (chosen_idx + 1) % total_hist;
+                }
             }
-            if (has_lat) jump_to_world_pos(intereff, lat.x, lat.y, lat.z, map_open, "CAMERA -> LATEST ALERT");
-            else         set_toast("NO BATTLE ALERTS YET", true);
+            g_last_alert_jump_ms = now_ms;
+            if (has_lat) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "ALERT %zu/%zu: %s", chosen_idx + 1, total_hist, lat.text.c_str());
+                jump_to_world_pos(intereff, lat.x, lat.y, lat.z, map_open, msg);
+            } else {
+                set_toast("NO BATTLE ALERTS YET", true);
+            }
         }
 
         g_prev_c = k_c; g_prev_r = k_r; g_prev_g = k_g; g_prev_q = k_q;
         g_prev_l = k_l; g_prev_f = k_f; g_prev_m = k_m; g_prev_o = k_o; g_prev_j = k_j;
+        g_prev_n = k_n; g_prev_b = k_b; g_prev_h = k_h;
 
         if (cfg.bookmarks_enabled) {
             for (int i = 0; i < 4; ++i) {
@@ -1004,6 +1327,7 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     } else {
         g_prev_c = g_prev_r = g_prev_g = g_prev_q = false;
         g_prev_l = g_prev_f = g_prev_m = g_prev_o = g_prev_j = false;
+        g_prev_n = g_prev_b = g_prev_h = false;
         for (bool& b : g_prev_num) b = false;
     }
 
@@ -1045,6 +1369,8 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     next.show_world_markers = g_cam_pins_on.load();
     next.show_toolbar       = cfg.show_toolbar;
     next.toolbar_collapsed  = g_toolbar_collapsed.load();
+    next.toolbar_x_permil   = g_toolbar_x_permil.load();
+    next.toolbar_y_permil   = g_toolbar_y_permil.load();
     next.show_legend        = cfg.show_legend;
     next.panel_open         = g_panel_open.load();
     next.menu_open          = menu_open;
@@ -1057,17 +1383,40 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     next.cmd_tether_active  = cmd_res.active;
     next.cmd_tether_clamped = cmd_res.tether_clamped || cmd_res.alt_clamped;
     next.cmd_radius_m       = cmd_rad;
+    next.cmd_proximity      = cmd_res.proximity_ratio;
+    if (cmd_res.active) {
+        next.cmd_anchor[0] = cmd_res.anchor_x;
+        next.cmd_anchor[1] = eye[1];
+        next.cmd_anchor[2] = cmd_res.anchor_z;
+        if (cmd_res.proximity_ratio >= 0.78f) {
+            constexpr int kCmdSegs = 32;
+            constexpr float kTwoPi = 6.283185307f;
+            next.cmd_tether_ring.reserve(kCmdSegs + 1);
+            for (int s = 0; s <= kCmdSegs; ++s) {
+                float ang = (static_cast<float>(s % kCmdSegs) / static_cast<float>(kCmdSegs)) * kTwoPi;
+                float rx = cmd_res.anchor_x + cosf(ang) * cmd_rad;
+                float rz = cmd_res.anchor_z + sinf(ang) * cmd_rad;
+                float ry = eye[1];
+                seh_get_ground_height(intereff, rx, rz, &ry);
+                next.cmd_tether_ring.push_back({rx, ry + 0.35f, rz});
+            }
+        }
+    }
 
     next.feed_on            = g_feed_on.load();
     next.feed_dur_sec       = cfg.feed_duration_sec;
     next.feed_events        = active_feed;
 
-    next.comms_on           = g_comms_on.load();
-    next.optics_on          = g_optics_on.load();
-    next.optics_style       = g_optics_style.load();
-    next.binoc_mode         = (has_cam && !map_open) ? seh_read_binoc_mode(intereff) : 0;
+    next.comms_on              = g_comms_on.load();
+    next.optics_on             = g_optics_on.load();
+    next.optics_style          = g_optics_style.load();
+    next.player_side           = g_player_side;
+    next.resolved_optics_style = resolve_optics_style(next.optics_style, g_player_side);
+    next.optics_night_glow     = g_optics_night_glow.load();
+    next.binoc_mode            = (has_cam && !map_open) ? seh_read_binoc_mode(intereff) : 0;
 
     if (has_cam && next.optics_on && next.binoc_mode != 0) {
+        next.optics_mil_px = compute_mil_px_from_vp(vp, sh);
         float inv_vp[16] = {};
         if (invert_mat4(vp, inv_vp)) {
             auto unp0 = [&](float nz, float p[3]) -> bool {
@@ -1086,6 +1435,14 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                 float fz = (cwb < cwa) ? (pa[2] - pb[2]) : (pb[2] - pa[2]);
                 next.cam_azimuth_deg = compute_azimuth_deg(fx, fz);
             }
+            float center_hit[3] = {};
+            if (raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, 0.0f, 0.0f, center_hit)) {
+                float dx = center_hit[0] - eye[0];
+                float dy = center_hit[1] - eye[1];
+                float dz = center_hit[2] - eye[2];
+                next.has_optics_range = true;
+                next.optics_range_m   = sqrtf(dx * dx + dy * dy + dz * dz);
+            }
         }
     }
 
@@ -1102,7 +1459,8 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
     bool over_ui = false;
     if (has_cursor && next.show_toolbar && !menu_open) {
         auto lay = compute_toolbar_layout(sw, sh, next.toolbar_collapsed, next.panel_open,
-                                          static_cast<int>(active_feed.size()));
+                                          static_cast<int>(active_feed.size()),
+                                          next.toolbar_x_permil, next.toolbar_y_permil);
         over_ui = point_in_ui(lay, mouse_x, mouse_y);
     }
 
@@ -1140,6 +1498,19 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
             raw.resize(n);
             dedup_and_sort_cover_slots(raw, ax, az, cfg.cover_radius_m, cfg.cover_max_markers);
             next.cover_slots = std::move(raw);
+            if (has_cursor_hit) {
+                float best_d2 = 4.5f * 4.5f;
+                for (const auto& cs : next.cover_slots) {
+                    float dx = cs.x - cursor_hit[0];
+                    float dz = cs.z - cursor_hit[2];
+                    float d2 = dx * dx + dz * dz;
+                    if (d2 <= best_d2) {
+                        best_d2 = d2;
+                        next.has_hovered_cover = true;
+                        next.hovered_cover     = cs;
+                    }
+                }
+            }
         }
     }
 
@@ -1170,10 +1541,16 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                 }
                 next.los_path.push_back({cursor_hit[0], cursor_hit[1] + 0.35f, cursor_hit[2]});
 
+                std::vector<LosObstacle> obstacles(128);
+                uint32_t obs_n = seh_collect_building_obstacles(
+                    intereff, upos[0], upos[2], cursor_hit[0], cursor_hit[2], obstacles.data(), 128);
+                obstacles.resize(obs_n);
+
                 float low_h  = is_veh ? cfg.vehicle_hull_m   : cfg.infantry_low_m;
                 float high_h = is_veh ? cfg.vehicle_turret_m : cfg.infantry_eye_m;
                 next.los = evaluate_terrain_los(upos, cursor_hit, is_veh, low_h, high_h,
-                                                cfg.target_height_m, sample_y, kLosSampleCount);
+                                                cfg.target_height_m, sample_y, kLosSampleCount,
+                                                obstacles.data(), obstacles.size());
             }
 
             if (next.rings_on) {
@@ -1255,11 +1632,12 @@ bool is_pointer_over_ui() {
         std::lock_guard<std::mutex> lk(g_mtx);
         feed_n = static_cast<int>(g_snap.feed_events.size());
     }
-    auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(), feed_n);
+    auto lay = compute_toolbar_layout(sw, sh, g_toolbar_collapsed.load(), g_panel_open.load(), feed_n,
+                                      g_toolbar_x_permil.load(), g_toolbar_y_permil.load());
     return point_in_ui(lay, mx, my);
 }
 
-void on_ui_mouse_click(float client_x, float client_y, bool is_right_click) {
+static void push_mouse_event(float client_x, float client_y, bool is_right_click, bool is_down) {
     HWND hwnd = g_last_hwnd.load();
     float sw = g_screen_w.load();
     float sh = g_screen_h.load();
@@ -1276,9 +1654,22 @@ void on_ui_mouse_click(float client_x, float client_y, bool is_right_click) {
         }
     }
     std::lock_guard<std::mutex> lk(g_mtx);
-    if (g_click_queue.size() < 16) {
-        g_click_queue.push_back({sx, sy, is_right_click});
+    if (g_mouse_queue.size() < 32) {
+        g_mouse_queue.push_back({sx, sy, is_right_click, is_down});
     }
+}
+
+void on_ui_mouse_down(float client_x, float client_y, bool is_right_click) {
+    push_mouse_event(client_x, client_y, is_right_click, true);
+}
+
+void on_ui_mouse_up(float client_x, float client_y, bool is_right_click) {
+    push_mouse_event(client_x, client_y, is_right_click, false);
+}
+
+void on_ui_mouse_click(float client_x, float client_y, bool is_right_click) {
+    push_mouse_event(client_x, client_y, is_right_click, true);
+    if (!is_right_click) push_mouse_event(client_x, client_y, false, false);
 }
 
 void set_ui_mouse_held(bool held) { g_ui_mouse_held.store(held); }
@@ -1293,6 +1684,7 @@ bool is_cam_pins_on()       { return g_cam_pins_on.load(); }
 bool is_toolbar_collapsed() { return g_toolbar_collapsed.load(); }
 bool is_comms_on()          { return g_comms_on.load(); }
 bool is_optics_on()         { return g_optics_on.load(); }
+bool is_optics_night_glow() { return g_optics_night_glow.load(); }
 bool is_cmd_view_on()       { return g_cmd_view_on.load(); }
 bool is_cmd_strict()        { return g_cmd_strict.load(); }
 bool is_feed_on()           { return g_feed_on.load(); }
@@ -1306,6 +1698,7 @@ void toggle_cover() {
 void toggle_natural_cover() {
     bool v = !g_natural_on.load();
     g_natural_on.store(v);
+    save_preferences();
     set_toast(v ? "NATURAL COVER SHOWN" : "NATURAL COVER HIDDEN", false);
 }
 
@@ -1318,6 +1711,7 @@ void toggle_rangefinder() {
 void toggle_rings() {
     bool v = !g_rings_on.load();
     g_rings_on.store(v);
+    save_preferences();
     set_toast(v ? "RANGE RINGS ON" : "RANGE RINGS OFF", false);
 }
 
@@ -1329,6 +1723,7 @@ void toggle_panel() {
 void toggle_cam_pins() {
     bool v = !g_cam_pins_on.load();
     g_cam_pins_on.store(v);
+    save_preferences();
     set_toast(v ? "CAM BOOKMARK PINS ON" : "CAM BOOKMARK PINS OFF", false);
 }
 
@@ -1336,6 +1731,7 @@ void toggle_toolbar_collapsed() {
     bool v = !g_toolbar_collapsed.load();
     g_toolbar_collapsed.store(v);
     if (v) g_panel_open.store(false);
+    save_preferences();
 }
 
 void toggle_comms() {
@@ -1347,6 +1743,7 @@ void toggle_comms() {
 void toggle_optics() {
     bool v = !g_optics_on.load();
     g_optics_on.store(v);
+    save_preferences();
     set_toast(v ? "OPTICAL RETICLE ON" : "OPTICAL RETICLE OFF", false);
 }
 
@@ -1355,16 +1752,26 @@ int get_optics_style() {
 }
 
 void cycle_optics_style() {
-    static const char* kNames[4] = {
+    static const char* kNames[5] = {
+        "OPTICS: AUTO (FACTION)",
         "OPTICS: DIENSTGLAS 6x30",
         "OPTICS: SOVIET B6x30",
         "OPTICS: TZF 9b / 12",
         "OPTICS: TMFD-7 / PT-4-7",
     };
-    int next = (g_optics_style.load() + 1) % 4;
+    int cur = g_optics_style.load();
+    int next = (cur < -1 || cur >= 3) ? -1 : (cur + 1);
     g_optics_style.store(next);
     if (!g_optics_on.load()) g_optics_on.store(true);
-    set_toast(kNames[next], false);
+    save_preferences();
+    set_toast(kNames[next + 1], false);
+}
+
+void toggle_optics_night_glow() {
+    bool v = !g_optics_night_glow.load();
+    g_optics_night_glow.store(v);
+    save_preferences();
+    set_toast(v ? "OPTICS: NIGHT ILLUM ON" : "OPTICS: NIGHT ILLUM OFF", false);
 }
 
 void toggle_cmd_view() {
@@ -1377,12 +1784,14 @@ void toggle_cmd_strict() {
     bool v = !g_cmd_strict.load();
     g_cmd_strict.store(v);
     if (!g_cmd_view_on.load()) g_cmd_view_on.store(true);
+    save_preferences();
     set_toast(v ? "COMMANDER VIEW: STRICT TETHER" : "COMMANDER VIEW: STANDARD TETHER", false);
 }
 
 void toggle_feed() {
     bool v = !g_feed_on.load();
     g_feed_on.store(v);
+    save_preferences();
     set_toast(v ? "BATTLE EVENT FEED ON" : "BATTLE EVENT FEED OFF", false);
 }
 

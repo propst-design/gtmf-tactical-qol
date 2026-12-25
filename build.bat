@@ -17,7 +17,7 @@ cl /nologo /std:c++17 /O2 /MT /utf-8 /EHsc /W3 /DNOMINMAX /D_CRT_SECURE_NO_WARNI
    src\qol\qol_overlay.cpp ^
    src\qol\qol_runtime.cpp ^
    src\dllmain.cpp ^
-   /link user32.lib d3d11.lib dxgi.lib d3dcompiler.lib
+   /link user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib
 if errorlevel 1 exit /b 1
 
 echo [2/4] Compiling test_qol.exe...
@@ -38,9 +38,9 @@ mkdir build\pkg
 copy /Y gtmf_mod.json build\pkg\gtmf_mod.json >nul
 copy /Y build\gtmf_tactical_qol.dll build\pkg\gtmf_tactical_qol.dll >nul
 copy /Y gtmf_tactical_qol.ini build\pkg\gtmf_tactical_qol.ini >nul
-if exist build\gtmf-tactical-qol-v1.3.0.zip del /Q build\gtmf-tactical-qol-v1.3.0.zip
-powershell -NoProfile -Command "Compress-Archive -Path 'build\pkg\*' -DestinationPath 'build\gtmf-tactical-qol-v1.3.0.zip' -Force"
+if exist build\gtmf-tactical-qol-v1.4.0.zip del /Q build\gtmf-tactical-qol-v1.4.0.zip
+powershell -NoProfile -Command "Compress-Archive -Path 'build\pkg\*' -DestinationPath 'build\gtmf-tactical-qol-v1.4.0.zip' -Force"
 if errorlevel 1 exit /b 1
 rmdir /s /q build\pkg
 
-echo [OK] Build, tests, and package build\gtmf-tactical-qol-v1.3.0.zip succeeded!
+echo [OK] Build, tests, and package build\gtmf-tactical-qol-v1.4.0.zip succeeded!
