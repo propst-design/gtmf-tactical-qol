@@ -567,6 +567,79 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                 float py = (std::max)(64.0f,  (std::min)(sh - 150.0f, ty - 26.0f));
                 d->push_pill_tag(px, py, 1.05f, readout, ar, ag, ab, 0.95f);
             }
+
+            // Compact Terrain Elevation Cross-Section Mini-Profile (bottom-center)
+            if (snap.show_elev_profile && snap.los_ground_ys.size() >= 2) {
+                auto prof = qol::build_los_elevation_profile(
+                    snap.los_ground_ys,
+                    snap.unit_pos[1] + snap.los_eye_h_m,
+                    snap.target_pos[1] + snap.los_target_h_m);
+                if (prof.norm_terrain.size() >= 2) {
+                    const float pw = 228.0f, ph = 54.0f;
+                    const float px0 = sw * 0.5f - pw * 0.5f;
+                    const float py0 = sh - 146.0f;
+
+                    float sr = 0.30f, sg = 0.92f, sb = 0.50f;
+                    const char* short_st = "CLEAR";
+                    if (snap.los.status == qol::LosStatus::HullDown) {
+                        sr = 0.96f; sg = 0.78f; sb = 0.28f;
+                        short_st = snap.is_vehicle ? "HULL-DN" : "MASKED";
+                    } else if (snap.los.status == qol::LosStatus::BuildingBlocked) {
+                        sr = 0.94f; sg = 0.52f; sb = 0.24f;
+                        short_st = "BLDG";
+                    } else if (snap.los.status == qol::LosStatus::RidgeBlocked) {
+                        sr = 0.94f; sg = 0.32f; sb = 0.26f;
+                        short_st = "BLOCKED";
+                    }
+
+                    d->push_rect(px0 + 1.5f, py0 + 1.5f, pw, ph, 0.0f, 0.0f, 0.0f, 0.48f);
+                    d->push_rect(px0, py0, pw, ph, 0.05f, 0.07f, 0.06f, 0.88f);
+                    d->push_rect(px0, py0, pw, 2.0f, sr, sg, sb, 0.95f);
+                    d->push_border(px0, py0, pw, ph, 1.0f, 0.32f, 0.40f, 0.32f, 0.75f);
+
+                    d->push_text(px0 + 7.0f, py0 + 4.0f, 0.80f, "LOS PROFILE", 0.82f, 0.86f, 0.78f, 0.92f);
+                    char pinfo[48];
+                    snprintf(pinfo, sizeof(pinfo), "%+.0fM %s", snap.los.elev_delta_m, short_st);
+                    d->push_text(px0 + pw - 86.0f, py0 + 4.0f, 0.80f, pinfo, sr, sg, sb, 0.95f);
+
+                    const float gx = px0 + 8.0f;
+                    const float gy = py0 + 18.0f;
+                    const float gw = pw - 16.0f;
+                    const float gh = ph - 24.0f;
+                    const float base_y = gy + gh;
+                    const size_t np = prof.norm_terrain.size();
+
+                    for (size_t i = 0; i + 1 < np; ++i) {
+                        float t0 = static_cast<float>(i) / static_cast<float>(np - 1);
+                        float t1 = static_cast<float>(i + 1) / static_cast<float>(np - 1);
+                        float sx0 = gx + gw * t0;
+                        float sx1 = gx + gw * t1;
+                        float sy0 = base_y - prof.norm_terrain[i] * gh;
+                        float sy1 = base_y - prof.norm_terrain[i + 1] * gh;
+                        float fill_top = 0.5f * (sy0 + sy1);
+                        float fill_h = (std::max)(1.0f, base_y - fill_top);
+                        d->push_rect(sx0, fill_top, (std::max)(1.5f, sx1 - sx0 + 0.5f), fill_h, 0.22f, 0.30f, 0.22f, 0.65f);
+                        d->push_line(sx0, sy0, sx1, sy1, 1.3f, 0.60f, 0.76f, 0.58f, 0.92f);
+                    }
+
+                    float lsy = base_y - prof.norm_start_y * gh;
+                    float ley = base_y - prof.norm_end_y * gh;
+                    if (snap.los.status == qol::LosStatus::RidgeBlocked || snap.los.status == qol::LosStatus::BuildingBlocked) {
+                        float bf = (std::max)(0.05f, (std::min)(0.95f, snap.los.block_frac));
+                        float bmx = gx + gw * bf;
+                        float bmy = lsy + (ley - lsy) * bf;
+                        d->push_line(gx, lsy, bmx, bmy, 1.5f, 0.30f, 0.88f, 0.48f, 0.90f);
+                        d->push_line(bmx, bmy, gx + gw, ley, 1.2f, 0.94f, 0.32f, 0.26f, 0.78f);
+                    } else {
+                        d->push_line(gx, lsy, gx + gw, ley, 1.5f, sr, sg, sb, 0.92f);
+                    }
+                    if (snap.los.has_crest) {
+                        float bf = (std::max)(0.02f, (std::min)(0.98f, snap.los.block_frac));
+                        float cx_tick = gx + gw * bf;
+                        d->push_rect(cx_tick - 1.0f, gy, 2.0f, gh, sr, sg, sb, 0.88f);
+                    }
+                }
+            }
         }
     }
 
@@ -698,7 +771,7 @@ void render_world_overlay(const GtmfOverlayDrawV1* d, bool is_tacgame) {
                         tr = 0.30f; tg = 0.92f; tb = 0.50f;
                         break;
                     case qol::UiButtonId::Rings:
-                        tip = "TERRAIN RANGE RINGS [ALT+G]";
+                        tip = "TERRAIN RANGE RINGS [ALT+G] | R-CLICK: PRESET";
                         tip_cx = lay.btn_rings.x + lay.btn_rings.w * 0.5f;
                         break;
                     case qol::UiButtonId::Comms:

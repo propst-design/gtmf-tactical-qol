@@ -434,4 +434,85 @@ inline const char* classify_armor_aspect(float deg) {
     return "REAR";
 }
 
+// =========================================================================
+// Customizable Range Rings & LOS Elevation Cross-Section Profile
+// =========================================================================
+
+inline std::vector<float> parse_ring_distances(const char* csv) {
+    std::vector<float> out;
+    if (csv && csv[0]) {
+        const char* p = csv;
+        while (*p) {
+            while (*p && (*p == ',' || *p == ';' || *p == ' ' || *p == '\t')) ++p;
+            if (!*p) break;
+            char* endp = nullptr;
+            float v = strtof(p, &endp);
+            if (endp == p) {
+                while (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t') ++p;
+                continue;
+            }
+            p = endp;
+            if (std::isfinite(v) && v >= 25.0f && v <= 4000.0f) {
+                out.push_back(v);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    std::vector<float> dedup;
+    for (float v : out) {
+        if (dedup.empty() || fabsf(v - dedup.back()) >= 1.0f) {
+            dedup.push_back(v);
+            if (dedup.size() >= 6) break;
+        }
+    }
+    if (dedup.empty()) {
+        dedup = {250.0f, 500.0f, 1000.0f, 1500.0f};
+    }
+    return dedup;
+}
+
+struct LosElevationProfile {
+    float              min_y        = 0.0f;
+    float              max_y        = 4.0f;
+    float              span_m       = 4.0f;
+    std::vector<float> norm_terrain;
+    float              norm_start_y = 0.0f;
+    float              norm_end_y   = 0.0f;
+};
+
+inline LosElevationProfile build_los_elevation_profile(const std::vector<float>& ground_ys,
+                                                       float start_eye_y,
+                                                       float target_top_y) {
+    LosElevationProfile prof;
+    if (ground_ys.empty()) return prof;
+    float min_v = (std::min)(start_eye_y, target_top_y);
+    float max_v = (std::max)(start_eye_y, target_top_y);
+    for (float y : ground_ys) {
+        if (!std::isfinite(y)) continue;
+        if (y < min_v) min_v = y;
+        if (y > max_v) max_v = y;
+    }
+    float span = max_v - min_v;
+    if (span < 4.0f) {
+        float mid = 0.5f * (min_v + max_v);
+        min_v = mid - 2.0f;
+        max_v = mid + 2.0f;
+        span  = 4.0f;
+    }
+    auto norm = [&](float y) -> float {
+        float t = (y - min_v) / span;
+        return (std::max)(0.0f, (std::min)(1.0f, t));
+    };
+    prof.min_y = min_v;
+    prof.max_y = max_v;
+    prof.span_m = span;
+    prof.norm_terrain.reserve(ground_ys.size());
+    for (float y : ground_ys) {
+        prof.norm_terrain.push_back(std::isfinite(y) ? norm(y) : 0.0f);
+    }
+    prof.norm_start_y = norm(start_eye_y);
+    prof.norm_end_y   = norm(target_top_y);
+    return prof;
+}
+
 } // namespace gtmf::qol

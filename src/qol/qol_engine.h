@@ -22,6 +22,8 @@ struct QolConfig {
 
     bool     range_on_start      = false;
     bool     rings_on_start      = true;
+    bool     show_elev_profile   = true;
+    std::vector<float> ring_distances_m = {250.0f, 500.0f, 1000.0f, 1500.0f};
     float    vehicle_hull_m      = 1.2f;
     float    vehicle_turret_m    = 2.3f;
     float    target_height_m     = 1.8f;
@@ -85,17 +87,21 @@ struct QolRenderSnapshot {
     CoverSlot              hovered_cover;
 
     // Rangefinder & LOS
-    bool                   range_on       = false;
-    bool                   rings_on       = true;
-    bool                   has_unit       = false;
-    bool                   has_los        = false;
-    bool                   is_vehicle     = false;
-    bool                   has_unit_dir   = false;
-    float                  unit_pos[3]    = {};
-    float                  unit_dir[3]    = {0.0f, 0.0f, 1.0f};
-    float                  target_pos[3]  = {};
+    bool                   range_on         = false;
+    bool                   rings_on         = true;
+    bool                   show_elev_profile = true;
+    bool                   has_unit         = false;
+    bool                   has_los          = false;
+    bool                   is_vehicle       = false;
+    bool                   has_unit_dir     = false;
+    float                  unit_pos[3]      = {};
+    float                  unit_dir[3]      = {0.0f, 0.0f, 1.0f};
+    float                  target_pos[3]    = {};
+    float                  los_eye_h_m      = 1.6f;
+    float                  los_target_h_m   = 1.8f;
     LosEvaluation          los;
     std::vector<WorldPt>   los_path;
+    std::vector<float>     los_ground_ys;
     std::vector<WorldPt>   front_wedge_pts; // terrain-draped +-30 deg frontal-armor arc (12 pts)
     std::vector<RangeRing> rings;
 

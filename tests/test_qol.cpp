@@ -498,6 +498,35 @@ int test_armor_aspect_angle() {
     return 0;
 }
 
+int test_ring_distances_and_elev_profile() {
+    ++g_tests_run;
+
+    auto r1 = parse_ring_distances("600, 100, 250, 250, 99999, -5, 400");
+    CHECK(r1.size() == 4);
+    CHECK(fabsf(r1[0] - 100.0f) < 0.01f);
+    CHECK(fabsf(r1[1] - 250.0f) < 0.01f);
+    CHECK(fabsf(r1[2] - 400.0f) < 0.01f);
+    CHECK(fabsf(r1[3] - 600.0f) < 0.01f);
+
+    auto r2 = parse_ring_distances("invalid, 5, 9999");
+    CHECK(r2.size() == 4 && fabsf(r2[0] - 250.0f) < 0.01f && fabsf(r2[3] - 1500.0f) < 0.01f);
+
+    std::vector<float> flat = {10.0f, 10.2f, 10.1f, 10.0f};
+    auto pflat = build_los_elevation_profile(flat, 11.6f, 11.8f);
+    CHECK(pflat.span_m >= 4.0f);
+    CHECK(pflat.norm_terrain.size() == 4);
+    for (float n : pflat.norm_terrain) CHECK(n >= 0.0f && n <= 1.0f);
+
+    std::vector<float> ridge = {10.0f, 18.0f, 12.0f};
+    auto pridge = build_los_elevation_profile(ridge, 11.6f, 13.8f);
+    CHECK(pridge.span_m >= 7.9f);
+    CHECK(pridge.norm_terrain[1] > pridge.norm_start_y);
+    CHECK(pridge.norm_terrain[1] > pridge.norm_end_y);
+
+    printf("  [PASS] test_ring_distances_and_elev_profile\n");
+    return 0;
+}
+
 int test_plugin_dll_load() {
     ++g_tests_run;
     HMODULE mod = LoadLibraryW(L"build\\gtmf_tactical_qol.dll");
@@ -523,6 +552,7 @@ int main() {
     if (test_comm_link_and_azimuth() != 0) return 1;
     if (test_v140_los_optics_roles_and_history() != 0) return 1;
     if (test_armor_aspect_angle() != 0) return 1;
+    if (test_ring_distances_and_elev_profile() != 0) return 1;
     if (test_plugin_dll_load() != 0) return 1;
     printf("All %d test suites PASSED.\n", g_tests_run);
     return 0;

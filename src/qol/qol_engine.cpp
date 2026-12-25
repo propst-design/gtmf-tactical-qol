@@ -56,7 +56,6 @@ constexpr size_t GAMECAM_OFF_FLAG4A8  = 0x4A8;
 
 constexpr int   kLosSampleCount   = 48;
 constexpr int   kRingSegments     = 48;
-constexpr float kRingRadii[4]     = {250.0f, 500.0f, 1000.0f, 1500.0f};
 
 std::mutex g_mtx;
 QolConfig  g_cfg;
@@ -77,6 +76,8 @@ std::atomic<bool> g_comms_on{false};
 std::atomic<bool> g_optics_on{true};
 std::atomic<int>  g_optics_style{-1};
 std::atomic<bool> g_optics_night_glow{false};
+std::atomic<int>  g_ring_preset{0};
+int               g_rings_cached_preset = -1;
 std::atomic<bool> g_cmd_view_on{false};
 std::atomic<bool> g_cmd_strict{false};
 std::atomic<bool> g_feed_on{true};
@@ -907,6 +908,10 @@ void load_config(const char* ini_path_utf8) {
 
         cfg.range_on_start     = GetPrivateProfileIntA("rangefinder", "enabled_on_start", 0, ini_path_utf8) != 0;
         cfg.rings_on_start     = GetPrivateProfileIntA("rangefinder", "show_range_rings", 1, ini_path_utf8) != 0;
+        cfg.show_elev_profile  = GetPrivateProfileIntA("rangefinder", "show_elev_profile", 1, ini_path_utf8) != 0;
+        char ring_buf[128]{};
+        GetPrivateProfileStringA("rangefinder", "ring_distances_m", "250,500,1000,1500", ring_buf, sizeof(ring_buf), ini_path_utf8);
+        cfg.ring_distances_m   = parse_ring_distances(ring_buf);
         cfg.vehicle_hull_m     = (std::max)(0.4f, (std::min)(3.5f, read_ini_float("rangefinder", "vehicle_hull_m", 1.2f, ini_path_utf8)));
         cfg.vehicle_turret_m   = (std::max)(cfg.vehicle_hull_m + 0.2f, (std::min)(5.0f, read_ini_float("rangefinder", "vehicle_turret_m", 2.3f, ini_path_utf8)));
         cfg.target_height_m    = (std::max)(0.5f, (std::min)(4.0f, read_ini_float("rangefinder", "target_height_m", 1.8f, ini_path_utf8)));
@@ -1147,7 +1152,20 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                 else             toggle_cover();
                 break;
             case UiButtonId::Los:        toggle_rangefinder(); break;
-            case UiButtonId::Rings:      toggle_rings(); break;
+            case UiButtonId::Rings:
+                if (right_click) {
+                    int next_p = (g_ring_preset.load() + 1) % 3;
+                    g_ring_preset.store(next_p);
+                    g_rings_on.store(true);
+                    g_rings_cached_valid = false;
+                    const char* plbl = (next_p == 1) ? "RANGE RINGS: INFANTRY / AT (100-600M)"
+                                     : (next_p == 2) ? "RANGE RINGS: HEAVY ARMOR (500-2000M)"
+                                                     : "RANGE RINGS: DEFAULT / INI";
+                    set_toast(plbl, false);
+                } else {
+                    toggle_rings();
+                }
+                break;
             case UiButtonId::Comms:      toggle_comms(); break;
             case UiButtonId::Drawer:     toggle_panel(); break;
             case UiButtonId::NatCover:   toggle_natural_cover(); break;
@@ -1558,11 +1576,14 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
 
             if (has_cursor_hit) {
                 next.has_los = true;
+                next.show_elev_profile = cfg.show_elev_profile;
                 memcpy(next.target_pos, cursor_hit, sizeof(cursor_hit));
 
                 float sample_y[kLosSampleCount] = {};
                 next.los_path.reserve(kLosSampleCount + 2);
+                next.los_ground_ys.reserve(kLosSampleCount + 2);
                 next.los_path.push_back({upos[0], upos[1] + 0.35f, upos[2]});
+                next.los_ground_ys.push_back(upos[1]);
                 for (int i = 0; i < kLosSampleCount; ++i) {
                     float t = static_cast<float>(i + 1) / static_cast<float>(kLosSampleCount + 1);
                     float sx = upos[0] + (cursor_hit[0] - upos[0]) * t;
@@ -1571,8 +1592,10 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                     seh_get_ground_height(intereff, sx, sz, &sy);
                     sample_y[i] = sy;
                     next.los_path.push_back({sx, sy + 0.35f, sz});
+                    next.los_ground_ys.push_back(sy);
                 }
                 next.los_path.push_back({cursor_hit[0], cursor_hit[1] + 0.35f, cursor_hit[2]});
+                next.los_ground_ys.push_back(cursor_hit[1]);
 
                 std::vector<LosObstacle> obstacles(128);
                 uint32_t obs_n = seh_collect_building_obstacles(
@@ -1581,19 +1604,27 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
 
                 float low_h  = is_veh ? cfg.vehicle_hull_m   : cfg.infantry_low_m;
                 float high_h = is_veh ? cfg.vehicle_turret_m : cfg.infantry_eye_m;
+                next.los_eye_h_m    = high_h;
+                next.los_target_h_m = cfg.target_height_m;
                 next.los = evaluate_terrain_los(upos, cursor_hit, is_veh, low_h, high_h,
                                                 cfg.target_height_m, sample_y, kLosSampleCount,
                                                 obstacles.data(), obstacles.size());
             }
 
             if (next.rings_on) {
+                int preset = g_ring_preset.load();
                 float dx = upos[0] - g_rings_cached_pos[0];
                 float dz = upos[2] - g_rings_cached_pos[2];
-                if (!g_rings_cached_valid || (dx * dx + dz * dz) > 2.25f) {
+                if (!g_rings_cached_valid || g_rings_cached_preset != preset || (dx * dx + dz * dz) > 2.25f) {
+                    std::vector<float> active_radii;
+                    if (preset == 1)      active_radii = {100.0f, 250.0f, 400.0f, 600.0f};
+                    else if (preset == 2) active_radii = {500.0f, 1000.0f, 1500.0f, 2000.0f};
+                    else                  active_radii = cfg.ring_distances_m;
+
                     g_rings_cached.clear();
-                    g_rings_cached.reserve(4);
+                    g_rings_cached.reserve(active_radii.size());
                     constexpr float kTwoPi = 6.283185307f;
-                    for (float r : kRingRadii) {
+                    for (float r : active_radii) {
                         RangeRing ring;
                         ring.radius_m = r;
                         ring.pts.reserve(kRingSegments + 1);
@@ -1608,6 +1639,7 @@ void on_frame_update(void* intereff, void* game_hwnd, bool menu_open, bool windo
                         g_rings_cached.push_back(std::move(ring));
                     }
                     memcpy(g_rings_cached_pos, upos, sizeof(upos));
+                    g_rings_cached_preset = preset;
                     g_rings_cached_valid = true;
                 }
                 next.rings = g_rings_cached;
