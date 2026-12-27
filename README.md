@@ -26,7 +26,7 @@ A lightweight, 100% Co-op lockstep-safe **Universal Plugin** (`gtmf_plugins/gtmf
 
 ## Installation
 
-Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.6.2.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
+Install directly via **GTMF Mod Manager** (Catalog or drag-and-drop `gtmf-tactical-qol-v1.6.3.zip`). Works alongside `gtmf-coop` and `gtmf-trench-dig`.
 
 ## Configuration
 

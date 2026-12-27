@@ -1,6 +1,7 @@
 #include "qol_engine.h"
 #include "qol_ui_layout.h"
 #include "../common/log.h"
+#include "../common/unit_state.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,11 +37,9 @@ constexpr size_t TRENCHER_OFF_GRID_MAX  = 0x190;
 constexpr size_t TRENCHER_OFF_GRID_BASE = 0x340;
 constexpr size_t TRENCHER_OFF_DISABLED  = 0x254A8; // 0x25428 before the Dec 27 2026 build
 
-constexpr size_t DIVUNIT_OFF_VEH        = 0x40;
 constexpr size_t DIVUNIT_OFF_SIDE       = 0x60;
 constexpr size_t DIVUNIT_OFF_TR_TYPE    = 0x390;
 constexpr size_t DIVUNIT_OFF_FLAGS      = 0x3A8;
-constexpr size_t DIVUNIT_OFF_VEH_ALT    = 0x3B0;
 constexpr size_t DIVUNIT_OFF_PARENT_H   = 0x2A80;
 constexpr size_t TECHN_OFF_VIS_TIMER    = 0x75C; // float written by i_visman via vt[0x398] (adv_game!0x19FAAC)
 
@@ -369,13 +368,11 @@ static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bo
         if (!du) return false;
 
         using GetPos_t  = const float*(__fastcall*)(void*);
-        using IsAlive_t = uint8_t(__fastcall*)(void*);
 
-        void* veh = *reinterpret_cast<void**>(du + 0x40);
-        if (!veh) veh = *reinterpret_cast<void**>(du + 0x3B0);
+        void* veh = unit_state::unit_vehicle(du);
         if (veh) {
             auto vvt = *reinterpret_cast<void***>(veh);
-            if (reinterpret_cast<IsAlive_t>(vvt[0xD0 / 8])(veh)) {
+            if (unit_state::is_effective(veh)) {
                 const float* p = reinterpret_cast<GetPos_t>(vvt[0x58 / 8])(veh);
                 if (p && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
                     out_pos[0] = p[0];
@@ -413,7 +410,7 @@ static bool seh_query_primary_selected_unit(void* intereff, float out_pos[3], bo
             void* s = ptrs[i];
             if (!s) continue;
             auto svt2 = *reinterpret_cast<void***>(s);
-            if (!reinterpret_cast<IsAlive_t>(svt2[0xD0 / 8])(s)) continue;
+            if (!unit_state::is_effective(s)) continue;
             const float* p = reinterpret_cast<GetPos_t>(svt2[0x58 / 8])(s);
             if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
             sx += p[0]; sy += p[1]; sz += p[2];
@@ -703,12 +700,11 @@ static uint32_t seh_collect_unit_snapshots(void* intereff, uint32_t player_side,
             snap.cfg_tr_type = *reinterpret_cast<const uint32_t*>(du + DIVUNIT_OFF_TR_TYPE);
             snap.link_state  = snap.is_friendly ? get_link(divs, h) : -1;
 
-            void* veh = *reinterpret_cast<void**>(du + DIVUNIT_OFF_VEH);
-            if (!veh) veh = *reinterpret_cast<void**>(du + DIVUNIT_OFF_VEH_ALT);
+            void* veh = unit_state::unit_vehicle(du);
             if (veh) {
                 snap.is_vehicle = true;
                 auto vvt = *reinterpret_cast<void***>(veh);
-                snap.veh_alive   = reinterpret_cast<IsFlag_t>(vvt[0xD0 / 8])(veh) != 0;
+                snap.veh_alive   = unit_state::is_effective(veh);
                 snap.veh_immob   = reinterpret_cast<IsFlag_t>(vvt[0x238 / 8])(veh) != 0;
                 // NOTE: vt[0x368] compares [veh+0x3A44] >= 60.0f (verified adv_physic!0x180131A10)
                 // and is NOT gun-disabled. Leave false until the true weapon-damage slot is verified.
@@ -737,7 +733,7 @@ static uint32_t seh_collect_unit_snapshots(void* intereff, uint32_t player_side,
                             void* s = ptrs[k];
                             if (!s) continue;
                             auto svt = *reinterpret_cast<void***>(s);
-                            if (!reinterpret_cast<IsFlag_t>(svt[0xD0 / 8])(s)) continue;
+                            if (!unit_state::is_effective(s)) continue;
                             const float* p = reinterpret_cast<GetPos_t>(svt[0x58 / 8])(s);
                             if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
                             sx += p[0]; sy += p[1]; sz += p[2];
