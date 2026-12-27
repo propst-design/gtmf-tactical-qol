@@ -2,6 +2,7 @@
 #include "qol_engine.h"
 #include "qol_overlay.h"
 #include "../common/hook.h"
+#include "../common/game_build.h"
 #include "../common/log.h"
 
 #ifndef NOMINMAX
@@ -868,6 +869,13 @@ DWORD WINAPI init_thread(LPVOID) {
             for (int w = 0; w < 10; ++w) {
                 if (try_attach_coop()) return 0;
                 Sleep(30);
+            }
+            // Fixed RVAs: patching any other build overwrites unrelated code and crashes the game.
+            if (const auto gb = game_build::check_loaded(); !gb.ok) {
+                LOG_ERROR("gtmf_tactical_qol DISABLED: this game build is not supported (%s stamp %08X, need %s). "
+                          "No hooks installed; the game runs without this mod.",
+                          gb.module, gb.found, game_build::kSupportedBuild);
+                return 0;
             }
             sp::install_standalone(h_interf, h_rend);
             install_input_iat_hooks();
