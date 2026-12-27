@@ -31,8 +31,8 @@ namespace gtmf::qol_runtime {
 namespace {
 
 // Verified GRAVITECH3 6.02 RVAs
-constexpr uintptr_t RVA_INTERF_FRAME_UPDATE  = 0x545B0; // adv_interf.codelib (18 stolen bytes)
-constexpr uintptr_t RVA_BASIC_RENDER_PRESENT = 0x86680; // basic_render.codelib (18 stolen bytes)
+constexpr uintptr_t RVA_INTERF_FRAME_UPDATE  = 0x54C20; // adv_interf.codelib (18 stolen bytes)
+constexpr uintptr_t RVA_BASIC_RENDER_PRESENT = 0x868A0; // basic_render.codelib (18 stolen bytes)
 constexpr size_t    INTERF_OFF_CAMERA        = 0x1F8;
 
 std::atomic<bool>        g_started{false};
@@ -794,11 +794,15 @@ void install_standalone(HMODULE h_interf, HMODULE h_rend) {
     if (!h_interf || !h_rend) return;
     cb_battle_init(0);
 
+    static const uint8_t kExpectedInterfUpdate[18] = {0x48,0x8B,0xC4, 0x48,0x89,0x58,0x10, 0x55,0x56,0x57,
+                                                      0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57};
     bool ok1 = hook::install_inline_or_chain(
         g_hk_interf_update,
         reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h_interf) + RVA_INTERF_FRAME_UPDATE),
         reinterpret_cast<void*>(&Detour_InterfUpdate),
-        18);
+        18,
+        kExpectedInterfUpdate,
+        sizeof(kExpectedInterfUpdate));
 
     static const uint8_t kExpectedPrePresent[11] = {0x48,0x8B,0xC4, 0x57, 0x48,0x81,0xEC,0x90,0x03,0x00,0x00};
     bool ok2 = hook::install_inline_or_chain(

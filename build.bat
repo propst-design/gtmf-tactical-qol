@@ -40,9 +40,9 @@ copy /Y build\gtmf_tactical_qol.dll build\pkg\gtmf_tactical_qol.dll >nul
 copy /Y gtmf_tactical_qol.ini build\pkg\gtmf_tactical_qol.ini >nul
 copy /Y README.md build\pkg\README.md >nul
 copy /Y LICENSE build\pkg\LICENSE >nul
-if exist build\gtmf-tactical-qol-v1.6.1.zip del /Q build\gtmf-tactical-qol-v1.6.1.zip
-powershell -NoProfile -Command "Compress-Archive -Path 'build\pkg\*' -DestinationPath 'build\gtmf-tactical-qol-v1.6.1.zip' -Force"
+if exist build\gtmf-tactical-qol-v1.6.2.zip del /Q build\gtmf-tactical-qol-v1.6.2.zip
+powershell -NoProfile -Command "Compress-Archive -Path 'build\pkg\*' -DestinationPath 'build\gtmf-tactical-qol-v1.6.2.zip' -Force"
 if !errorlevel! neq 0 exit /b !errorlevel!
 rmdir /s /q build\pkg
 
-echo [OK] Build, tests, and package build\gtmf-tactical-qol-v1.6.1.zip succeeded!
+echo [OK] Build, tests, and package build\gtmf-tactical-qol-v1.6.2.zip succeeded!

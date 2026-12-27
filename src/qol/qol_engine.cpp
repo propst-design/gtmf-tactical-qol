@@ -18,7 +18,7 @@ namespace gtmf::qol {
 
 namespace {
 
-// Verified GRAVITECH3 6.02 i_intereff / subsystem offsets
+// Verified GRAVITECH3 (Dec 27 2026 build) i_intereff / subsystem offsets
 constexpr size_t INTERF_OFF_CAMERA    = 0x1F8; // i_camera*
 constexpr size_t INTERF_OFF_GAMECAM   = 0x228; // i_gamecam*
 constexpr size_t INTERF_OFF_MAPEFF    = 0x258; // i_mapeff*
@@ -34,7 +34,7 @@ constexpr size_t TRENCHER_OFF_GRID_INV  = 0x170;
 constexpr size_t TRENCHER_OFF_GRID_OFF  = 0x180;
 constexpr size_t TRENCHER_OFF_GRID_MAX  = 0x190;
 constexpr size_t TRENCHER_OFF_GRID_BASE = 0x340;
-constexpr size_t TRENCHER_OFF_DISABLED  = 0x25428;
+constexpr size_t TRENCHER_OFF_DISABLED  = 0x254A8; // 0x25428 before the Dec 27 2026 build
 
 constexpr size_t DIVUNIT_OFF_VEH        = 0x40;
 constexpr size_t DIVUNIT_OFF_SIDE       = 0x60;
